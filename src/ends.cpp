@@ -144,30 +144,11 @@ bool anchored(const Alignment &a, bool left, double rate) {
     errors += ops[left ? i : ops.size() - 1 - i] != '=';
   return errors <= rate * n;
 }
-std::string consensus(const std::vector<Tail> &tails, size_t nt,
-                      const std::map<int, RunModel> &models, unsigned support, size_t limit,
-                      double rate, bool ambiguous) {
-  // Choose a path from the first adequately represented quality/placement
-  // group. Never use an isolated longest/noisy read to define an end.
-  const Tail *seed = nullptr;
-  for (size_t phase = 0; phase < (ambiguous ? 2 : 1) && !seed; ++phase)
-    for (size_t t = 0; t < nt && !seed; ++t) {
-      size_t count = 0;
-      const Tail *best = nullptr;
-      for (const auto &x : tails)
-        if (x.alignment->tier == int(t) && (phase || x.unique)) {
-          ++count;
-          if (!best || x.sequence.size() > best->sequence.size() ||
-              (x.sequence.size() == best->sequence.size() && x.alignment->id < best->alignment->id))
-            best = &x;
-        }
-      if (count >= support)
-        seed = best;
-    }
-  if (!seed)
-    return {};
+std::string call_from_seed(const Tail &seed, const std::vector<Tail> &tails, size_t nt,
+                           const std::map<int, RunModel> &models, unsigned support, size_t limit,
+                           double rate, bool ambiguous) {
   auto target =
-      encode(repair_path(encode(seed->sequence).bases, tails, nt, support, limit, rate, ambiguous));
+      encode(repair_path(encode(seed.sequence).bases, tails, nt, support, limit, rate, ambiguous));
   // Bounded by --max-end-extension and terminal coverage. Unlike chromosome
   // storage, this small local pileup can retain every tier simultaneously.
   std::vector<std::vector<Histogram>> votes(target.bases.size(), std::vector<Histogram>(2 * nt));
@@ -219,6 +200,61 @@ std::string consensus(const std::vector<Tail> &tails, size_t nt,
     out.append(chosen.length, target.bases[i]);
   }
   return out;
+}
+// An alternative seed may propose a longer path, but cannot replace calls
+// already made from the preferred seed. Align outward from the same boundary
+// and splice only at an exact terminal match to the existing called prefix.
+void append_supported_suffix(std::string &called, const std::string &candidate, size_t limit,
+                             double rate) {
+  if (candidate.size() <= called.size())
+    return;
+  if (called.empty()) {
+    called = candidate;
+    return;
+  }
+  try {
+    auto join = prefix(candidate, called, rate);
+    const size_t anchor = std::min<size_t>(12, called.size());
+    if (join.ops.size() < anchor ||
+        !std::all_of(join.ops.end() - anchor, join.ops.end(), [](char op) { return op == '='; }))
+      return;
+    size_t end = join.query + std::min(candidate.size() - join.query, limit - called.size());
+    // Preserve the extension caller's whole-run cap even if the two
+    // reconstructions consume different raw lengths at the join.
+    while (end > join.query && end < candidate.size() && candidate[end - 1] == candidate[end])
+      --end;
+    called.append(candidate, join.query, end - join.query);
+  } catch (const std::runtime_error &) {
+    // Incompatible extensions do not replace the preferred path.
+  }
+}
+
+std::string consensus(const std::vector<Tail> &tails, size_t nt,
+                      const std::map<int, RunModel> &models, unsigned support, size_t limit,
+                      double rate, bool ambiguous) {
+  // Start with the established seed order. A short or noisy preferred seed
+  // can hide a supported continuation also covered by longer tails.
+  std::set<const Tail *> tried;
+  std::string called;
+  const size_t phases = ambiguous ? 2 : 1;
+  for (size_t phase = 0; phase < phases; ++phase)
+    for (size_t t = 0; t < nt; ++t) {
+      unsigned count = 0;
+      const Tail *seed = nullptr;
+      for (const auto &x : tails)
+        if (x.alignment->tier == int(t) && (phase || x.unique) &&
+            x.sequence.size() > called.size()) {
+          ++count;
+          if (!seed || x.sequence.size() > seed->sequence.size() ||
+              (x.sequence.size() == seed->sequence.size() && x.alignment->id < seed->alignment->id))
+            seed = &x;
+        }
+      if (count < support || !tried.insert(seed).second)
+        continue;
+      auto candidate = call_from_seed(*seed, tails, nt, models, support, limit, rate, ambiguous);
+      append_supported_suffix(called, candidate, limit, rate);
+    }
+  return called;
 }
 } // namespace
 

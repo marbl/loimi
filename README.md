@@ -628,6 +628,13 @@ added run must reach the end-support threshold: there is no sparse fallback.
 The last run of each tail is excluded because it may be truncated. Recovery
 stops at the first unsupported corrected-path run or the raw-base cap.
 
+If another tier or placement group has enough anchored tails extending past
+the called prefix, the caller also tries that group's longest tail as a seed.
+The same tier priorities and per-run support rules apply to each seed. An
+alternate seed can add a supported continuation only when its path aligns
+from the same boundary and matches at the join. Already called bases are
+preserved. The raw-base cap still applies to the combined extension.
+
 This is conservative seeded extension, not de novo assembly of arbitrary tails:
 it may still stop early where path alignment or read support is insufficient,
 and does not establish a telomere's exact biological repeat count. Read

@@ -93,6 +93,21 @@ int main() {
   std::vector<Input> reads(6, {truth});
   reads.insert(reads.end(), 20, {other, 1});
   check(extend(reads) == expected, "Lower tier overrode unique evidence");
+  // A short preferred-tier seed must not cap an independently supported
+  // continuation. The existing called prefix is kept at both contig ends.
+  const auto short_tail = truth.substr(0, 60);
+  std::vector<Input> mixed(5, {short_tail});
+  mixed.insert(mixed.end(), 7, {truth, 1});
+  for (bool left : {false, true})
+    check(extend(mixed, left) == expected, "Longer tier did not recover supported tail");
+  // An incompatible alternate tail cannot replace the preferred prefix.
+  const auto preferred = extend(std::vector<Input>(5, {short_tail}));
+  mixed.resize(5);
+  std::string incompatible;
+  while (incompatible.size() < 300)
+    incompatible += "AC";
+  mixed.insert(mixed.end(), 7, {incompatible, 1});
+  check(extend(mixed) == preferred, "Incompatible alternate replaced the preferred extension");
   // No unique tier qualifies: same-tier pooling remains available.
   reads.assign(7, {truth, 0, false});
   reads[0].sequence.insert(50, 1, truth[52]);

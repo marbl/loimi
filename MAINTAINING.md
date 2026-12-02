@@ -1,8 +1,8 @@
-# Maintaining hpc-consensus
+# Maintaining Loimi
 
-Start with `CONSENSUS_V2_DESIGN.md` for biological policy and `README.md` for
-the CLI contract. This guide explains where to make changes without accidentally
-changing that policy.
+The [README](README.md) describes current behavior and the CLI.
+The [design history](CONSENSUS_V2_DESIGN.md) records the original rationale.
+This guide describes the implementation contracts to preserve when changing Loimi.
 
 ## Module map
 
@@ -17,6 +17,7 @@ changing that policy.
 | `src/polish.cpp` | Raw-base candidate normalization, voting, edits and alignment tags |
 | `src/hp_flanks.hpp` | Raw query flank eligibility, including usable template-boundary overhangs |
 | `src/hp_refinement.hpp`, `src/hp_refinement.cpp` | Sparse uncertain-run local realignment and rebuilt tier evidence |
+| `src/repeat_refinement.cpp`, `src/repeat_anchors.hpp` | Repeat detection, anchor matching, and bounded run-assignment repair |
 | `src/ends.cpp` | Coverage-supported extension at biological template ends |
 | `src/parallel.hpp` | Bounded worker scheduling and joined exception propagation |
 | `src/main.cpp` | Native package ownership and pipeline stage orchestration |
@@ -49,38 +50,14 @@ storage lifetimes and original placement order, not just its final sequence.
 
 ## Development loop
 
-`make` builds the executable; `make test` runs six C++ and five Python test
-suites. Supply `VERKKO_ROOT` outside the expected submodule layout.
+`make` builds the executable. `make test` runs the C++ unit tests and Python
+integration and calibration tests. Supply `VERKKO_ROOT` outside the expected
+submodule layout.
 Use a fresh `BUILD_DIR` after changing compiler or build flags. Keep the
 Makefile source/test lists in sync when adding modules.
 
-Promoted defaults are 500 raw bases of query flank and, during polishing,
-HP realignment plus linked-event normalization. The disable switches are
-`--no-hp-flank-filter`, `--no-hp-realign`, and `--no-linked-events`.
-Extension remains enabled during polishing, with `--no-extend-ends` to disable.
-Expansion-only runs must never silently acquire raw alignment work.
-
-Performance port validation (2026-10-22): the 230441637 fixture with four threads,
-polishing, and CRAM took 19.91 s before and 13.37 s after; OS peak RSS was
-278.4/284.9 MiB. All text artifacts and decoded SAM records matched. Other runs
-were active, so timings are preliminary. This master policy accepts no edit in
-that fixture; native edited-template tests cover final-reference parallelism.
-Commands and hashes: `../hg002-test/perf-master/site230/comparison.json`.
-The full consensus-only part026 rerun is pending; its launch command writes
-`../cns-crash/full-026-perf.comparison.txt` only after successful completion and
-byte comparisons of FASTA and all four diagnostic outputs against the baseline.
-
-Initial raw realignment uses the valid HPC-derived raw trace's edit count as
-an optional Edlib upper bound, capped by the original error-rate limit. The
-bound is valid only for the same sequences and clipping. Regression tests
-compare exact traces, not just edit distances, including a long noisy input.
-
-Final-reference CRAM realignment runs in batches capped by `--batch-bases` and
-4,096 placements (one oversized read is admitted). Workers own separate
-placements; SAM emission and primary selection remain serial in original order.
-Expanded final traces are released after each batch. This bounds batch storage,
-not total RSS or individual aligner scratch. Native tests compare serial and
-parallel CRAM records across batch sizes.
+Expansion-only runs must avoid raw alignment work. Use the README for
+the settings that enable polishing, end extension, and CRAM export.
 
 1. Preserve a known-good executable before a behavior-preserving change.
 2. Add a small deterministic regression for the affected contract. Prefer
@@ -122,28 +99,67 @@ python3 tests/compare_versions.py \
 
 ## Performance and memory
 
-Measure sequential runs with identical Release compiler settings, input, model,
-options and thread count. Repeat and alternate order for small differences;
-filesystem cache and concurrent work can dominate short tests. Keep wall time,
-CPU time and peak RSS distinct. macOS `time -l` reports RSS in bytes; Linux
-`time -v` reports KiB. Caller `[memory]` lines are high-water marks, not live RSS,
-and exclude samtools' concurrent allocation. Batch size is not an RSS limit.
+### Allocation lifetimes
 
-The maintenance pass avoids reference-sized temporary substrings while applying
-edits or writing draft FASTA, and transfers the draft buffer when no edits exist.
-Insertion normalization tracks rotations and materializes the rotated allele
-once. These changes preserve votes and sequence. Their effect on total RSS
-depends on which earlier stage sets the peak; local savings need not lower the
-process high-water mark.
+| Stage | Storage and limits |
+| --- | --- |
+| Package scanning | The placement prepass reads one native read record at a time and retains package-wide placement counts. Main processing holds decoded reads for the active tig. Repeated placements share the decoded sequence, with a second copy only when the opposite orientation is needed. A regional run still scans the native package and loads the template FASTA, but retains reads only for the working prefix and its context. |
+| HPC alignment and voting | Batches target `--batch-bases` raw bases (8 million by default) or 4,096 placements, whichever threshold comes first. The last admitted read can take a batch over the base target. Read run arrays and expanded traces are temporary. Later stages retain packed traces only when needed. |
+| Draft construction | The dense vote bins, vote classes, and pending histograms are released before allocating the HPC-to-raw coordinate prefix array. Selected calls stay live while the draft is built. The calls are then released, and the coordinate array is released after the initial raw alignment stage. |
+| Raw alignment and polishing | Each alignment worker re-encodes its read and expands its trace locally. Worker scratch grows with the reads and intervals aligned concurrently. Polishing borrows sequences and packed traces, stores candidate events that pass the size, boundary, and homopolymer filters, and uses indexed interval endpoints to compute spanning depth. |
+| CRAM output | Final realignment also uses the base and placement batch limits. Expanded traces are released as records are written. Workers realign independently and SAM emission stays serial in package order to preserve primary selection. Temporary SAM and sort files can require substantial disk space. |
 
-Unexpected worker allocation failures now propagate after all workers join,
-instead of being recorded as ordinary read-alignment failures. This is a
-failure-handling change: resource exhaustion must fail the run, not lower QV by
-silently removing evidence. Incomplete staging output remains available for
-diagnosis and is not published as completed output.
+On a typical 64-bit build, the dense voting arrays use approximately **26 bytes
+per HPC run**: 8 bytes for the current bin, 16 for the selected call, and two
+one-byte arrays for the vote class and call flags. For 170 million runs, that
+is 4.42 GB (4.12 GiB). The dense allocation is independent of tier count.
+Sparse overflow histograms and pending evidence are additional costs.
+Pending evidence stores one 16-byte record per distinct observed length in a
+below-threshold unique histogram for later pooling within that tier. With
+the default support threshold of five, a pending histogram can have up to
+four records per run per tier, before container overhead and spare capacity.
+Increasing the threshold can increase that storage.
 
-Remaining major costs are native read storage, dense per-run arrays, sparse
-multi-allelic/low-depth evidence, diagnostic output, and raw edlib realignment.
-Replacing whole-read realignment with local windows or changing alignment ties
-could affect QV and is not part of this behavior-preserving pass. Full-chromosome
-performance and quality must still be verified on the target machine.
+The coordinate prefix uses about 8 bytes per run on a 64-bit build, or 1.36 GB
+(1.27 GiB) for the same 170-million-run tig. It coexists with the selected calls
+and growing draft, so the dense voting estimate alone cannot predict peak
+memory. Shared reads, diagnostic histograms, and alignment workspace also
+contribute. Bounds on repeat windows and terminal overhangs limit individual
+operations. Batch size alone cannot predict total RSS or bound a worker's
+aligner workspace.
+
+### Performance invariants
+
+- The initial raw alignment can use the edit count from the expanded HPC
+  trace as an Edlib search bound for the same sequence intervals and clipping.
+  Final CRAM realignment bounds the search by accounting for edits that touch
+  each read. These bounds must preserve the error limit and canonical trace.
+- Use views to write FASTA and avoid reference-sized copies during edit
+  application. Reuse the draft buffer when there are no edits. A lifetime
+  improvement in a later stage may leave the overall peak unchanged.
+- Keep external commands on the `posix_spawnp` path in `src/io.cpp`. Launching
+  samtools with `fork` can incur extra page-table and memory commit overhead in
+  a process that still has a large address space.
+- Let allocation failures propagate after workers join. Treating resource
+  exhaustion as an ordinary read rejection can silently discard evidence.
+  A failed run retains its staging directory for diagnosis.
+
+### Measuring changes
+
+Measure sequential runs with the same optimized build settings, input, model,
+options, and thread count. Repeat and alternate the order if the difference
+is small. Record wall time, CPU time, and peak RSS separately. Use
+`/usr/bin/time -l` on macOS (peak RSS in bytes) or `/usr/bin/time -v` on Linux
+(peak RSS in KiB).
+
+Caller `[memory]` lines show the process high-water mark in GiB across the
+whole invocation. The first stage that raises it helps locate the allocation.
+A later flat or high value says nothing about how much memory that stage
+currently holds. Loimi's stage logs exclude child memory. For CRAM runs,
+measure samtools sort or the whole job if the scheduler charges the parent
+and child together.
+
+Compare exact alignments as well as the final FASTA when optimizing alignment
+or changing batch sizes. Small fixtures are good output-equivalence checks.
+Use a representative large tig to verify memory and runtime at the scale
+where the optimization matters.

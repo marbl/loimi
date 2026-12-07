@@ -83,11 +83,15 @@ OffsetScore score_offset_overlap_local(const std::string &query, const std::stri
 // its highest usable tier; repeated placements and corrected/raw UUID aliases
 // cannot increase independent support. Inconclusive tiers fall through; throws
 // if no tier has sufficient corroboration, majority support and a resolved locus.
+// Only the final full-locus rescue passes a nonzero layout length. If no
+// origin wins, an exact template with a single supported phase may use a
+// well-supported copy contained in that layout.
 enum class OffsetSupportPolicy { Established, SparseRescue };
 OffsetChoice choose_joint_offset(const std::vector<int64_t> &candidates,
                                  const std::vector<OffsetRow> &rows,
                                  const std::string &reference = {},
-                                 OffsetSupportPolicy policy = OffsetSupportPolicy::Established);
+                                 OffsetSupportPolicy policy = OffsetSupportPolicy::Established,
+                                 size_t repeat_layout_length = 0);
 // Verify an exact period spanning at least two copies over the ENTIRE template.
 // Bounded candidate search; returns zero when no period is proven.
 size_t template_repeat_period(const std::string &reference);

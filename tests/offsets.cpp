@@ -344,6 +344,38 @@ int main() {
   check(rejects(periodic, 10254 + 971 + 400)); // Wrong repeat phase.
   check(rejects("", 12187));                   // No template: preserve the original ambiguity veto.
 
+  // Part006/tig523: six molecules split evenly between real copies of an
+  // exact repeat. Their phases straddle zero and agree within local drift.
+  const std::vector<int64_t> split_copies = {970, 1945};
+  const std::vector<OffsetRow> split_reads = {
+      {"a", 0, true, {{5536, 0}, {}}}, {"b", 0, true, {{5536, 0}, {}}},
+      {"c", 0, true, {{5536, 0}, {}}}, {"d", 0, true, {{}, {5536, 0}}},
+      {"e", 0, true, {{}, {5536, 0}}}, {"f", 0, true, {{}, {5536, 0}}}};
+  auto split_choice = choose_joint_offset(split_copies, split_reads, periodic, rescue_policy,
+                                          periodic.size() + 2500);
+  check(split_choice.value == 970 && split_choice.support == 3 && split_choice.informative == 6 &&
+        split_choice.repeat_period == 971);
+  auto rejects_split = [&](const std::vector<int64_t> &origins, const std::vector<OffsetRow> &rows,
+                           const std::string &ref, size_t layout_length) {
+    try {
+      (void)choose_joint_offset(origins, rows, ref, rescue_policy, layout_length);
+      return false;
+    } catch (const std::runtime_error &) {
+      return true;
+    }
+  };
+  check(rejects_split(split_copies, split_reads, periodic, 0)); // Only the last pass is enabled.
+  check(rejects_split(split_copies, split_reads, broken, broken.size() + 2500));
+  check(rejects_split({970, 2000}, split_reads, periodic, periodic.size() + 2500));
+  check(rejects_split(split_copies, split_reads, periodic, periodic.size() + 900));
+  auto aliases = split_reads;
+  aliases[2].molecule = aliases[1].molecule;
+  aliases[5].molecule = aliases[4].molecule;
+  // Keep the ordinary adaptive vote unresolved too: no copy has a majority.
+  aliases[0].unique = aliases[1].unique = aliases[2].unique = false;
+  aliases[3].unique = aliases[4].unique = aliases[5].unique = false;
+  check(rejects_split(split_copies, aliases, periodic, periodic.size() + 2500));
+
   for (size_t period : {127u, 971u, 2003u}) {
     auto unit = sequence.substr(0, period);
     std::string query;

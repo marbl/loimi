@@ -11,6 +11,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 
 namespace hpc {
 namespace {
@@ -516,9 +517,30 @@ BoundaryAlignment align_repeat_boundary(const std::string &q, const std::string 
                                std::min<size_t>(offset_local_span, (period - 1) / 2), rate);
 }
 
+// A whole-template period makes origins equivalent only when their residues
+// fit one small circular arc. Checking the arc (rather than linking nearby
+// pairs) prevents a chain of drift from joining incompatible repeat phases.
+static bool single_repeat_phase(const std::vector<int64_t> &candidates, size_t period) {
+  if (period < 2 || candidates.size() < 2)
+    return false;
+  const auto [first, last] = std::minmax_element(candidates.begin(), candidates.end());
+  if (*last - *first < int64_t(period) / 2)
+    return false;
+  std::vector<size_t> phases;
+  for (auto origin : candidates) {
+    auto residue = origin % int64_t(period);
+    phases.push_back(residue < 0 ? residue + int64_t(period) : residue);
+  }
+  std::sort(phases.begin(), phases.end());
+  size_t largest_gap = period - phases.back() + phases.front();
+  for (size_t i = 1; i < phases.size(); ++i)
+    largest_gap = std::max(largest_gap, phases[i] - phases[i - 1]);
+  return period - largest_gap <= std::min<size_t>(20, period / 4);
+}
+
 OffsetChoice choose_joint_offset(const std::vector<int64_t> &candidates,
                                  const std::vector<OffsetRow> &rows, const std::string &reference,
-                                 OffsetSupportPolicy policy) {
+                                 OffsetSupportPolicy policy, size_t repeat_layout_length) {
   const size_t n = candidates.size();
   if (!n || rows.empty())
     throw std::runtime_error("No joint offset candidates");
@@ -656,6 +678,35 @@ OffsetChoice choose_joint_offset(const std::vector<int64_t> &candidates,
                << " support=" << support[best]
                << " required=" << (adaptive && pass ? (total == 1 ? 1 : 2) : required)
                << " runner_up=" << runner << " tied=" << tied << " majority=" << majority << ";";
+    }
+  }
+  // The final full-locus pass may find unanimous phase evidence on an exact
+  // repeat even when individual copies split the votes. Every informative
+  // molecule voted for at least one candidate in this one phase. Choose a
+  // real contained origin with support from at least three molecules in the
+  // first qualifying tier. Never sum per-copy votes or invent a new origin.
+  if (adaptive && repeat_layout_length >= reference.size() && repeat_layout_length) {
+    const size_t exact_period = template_repeat_period(reference);
+    if (single_repeat_phase(candidates, exact_period)) {
+      const auto last_origin = int64_t(repeat_layout_length - reference.size());
+      for (auto tier : tiers) {
+        size_t best = n;
+        for (size_t i = 0; i < n; ++i) {
+          if (candidates[i] < 0 || candidates[i] > last_origin || votes[tier][i] < 3)
+            continue;
+          if (best == n ||
+              std::make_tuple(votes[tier][i], unique_votes[tier][i], -candidates[i]) >
+                  std::make_tuple(votes[tier][best], unique_votes[tier][best], -candidates[best]))
+            best = i;
+        }
+        if (best != n) {
+          size_t runner_up = 0;
+          for (size_t i = 0; i < n; ++i)
+            if (i != best && std::abs(candidates[i] - candidates[best]) > offset_local_span)
+              runner_up = std::max(runner_up, support[i]);
+          return {candidates[best], support[best], total, runner_up, tier, exact_period};
+        }
+      }
     }
   }
   throw std::runtime_error("Joint offset unresolved:" + rejected.str());

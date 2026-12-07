@@ -86,8 +86,10 @@ uniquely placed reads. If that fails, it tries internal and template anchors
 and scores candidate origins against their predicted read overlaps. In the
 final rescue, competing alignment locations can be compared across reads.
 Sparse cases can use fewer supporting reads when the evidence distinguishes
-the placement. Verified exact repeats use a deterministic choice among
-equivalent copies. An unresolved offset fails the tig.
+the placement. If an exact repeat's final candidates all agree on phase,
+Loimi can choose a contained copy supported by at least three independent
+molecules in one tier even when the votes split across repeat copies.
+An unresolved offset fails the tig.
 
 Reads that cross the template boundary are aligned to its overlapping portion
 and clipped at run boundaries. Those overhangs can later support extension.

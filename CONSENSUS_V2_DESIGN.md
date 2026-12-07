@@ -61,8 +61,10 @@ The last rescue keeps tied sequence locations long enough for other reads
 to distinguish them. Sparse evidence can lower the required support under
 ambiguity checks. A verified exact repeat allows a deterministic choice among
 equivalent offsets without implying that a biological copy was identified.
-An unresolved origin produces an explicit error rather than an arbitrary
-placement.
+If the final candidate set fits one phase of an exact repeat, a split vote
+can choose a contained origin with independent support in one tier. Votes
+for different copies never add to the support reported for the chosen
+origin. Competing phases still require a decisive placement.
 
 ## Separate placement evidence from read priority
 

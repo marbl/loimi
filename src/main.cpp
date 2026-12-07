@@ -150,7 +150,9 @@ static OffsetQueryKey offset_query_key(const Work &w) {
 static OffsetChoice sequence_offset_choice(const std::vector<Work> &work,
                                            const std::vector<size_t> &selected,
                                            const std::string &ref, size_t layout_length,
-                                           size_t period, double max_error, bool short_anchors) {
+                                           size_t verified_period, double max_error,
+                                           bool short_anchors) {
+  const size_t period = short_anchors ? 0 : verified_period;
   std::map<std::string, OffsetAnchorRow> proposals;
   std::map<OffsetQueryKey, std::vector<size_t>> query_groups;
   for (auto i : selected)
@@ -228,12 +230,17 @@ static OffsetChoice sequence_offset_choice(const std::vector<Work> &work,
     }
     auto choice = choose_joint_offset(candidates, rows, ref,
                                       period ? OffsetSupportPolicy::Established
-                                             : OffsetSupportPolicy::SparseRescue);
-    choice.repeat_period = period;
-    std::cerr << "offset rescue: shared sequence proposals, offset " << choice.value << ", period "
-              << period << ", support " << choice.support << "/" << choice.informative
-              << ", runner-up " << choice.runner_up << ", tier " << choice.tier << ", candidates "
-              << candidates.size() << ", short_anchors " << short_anchors << '\n';
+                                             : OffsetSupportPolicy::SparseRescue,
+                                      short_anchors && verified_period ? layout_length : 0);
+    if (period)
+      choice.repeat_period = period;
+    std::cerr << (short_anchors && choice.repeat_period
+                      ? "offset rescue: shared repeat phase, offset "
+                      : "offset rescue: shared sequence proposals, offset ")
+              << choice.value << ", period " << choice.repeat_period << ", support "
+              << choice.support << "/" << choice.informative << ", runner-up " << choice.runner_up
+              << ", tier " << choice.tier << ", candidates " << candidates.size()
+              << ", short_anchors " << short_anchors << '\n';
     return choice;
   }
   throw std::runtime_error("No supported sequence proposals");
@@ -514,8 +521,8 @@ static Offset infer_offset(std::vector<Work> &work, size_t layout_length, const 
     // locus set. Short chains are useful only when the initial loci fail.
     for (bool short_anchors : {false, true}) {
       try {
-        auto choice = sequence_offset_choice(work, selected, ref, layout_length,
-                                             short_anchors ? 0 : period, max_error, short_anchors);
+        auto choice = sequence_offset_choice(work, selected, ref, layout_length, period, max_error,
+                                             short_anchors);
         out.value = choice.value;
         out.layout_rescue = true;
         out.local_drift = !choice.repeat_period;

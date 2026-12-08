@@ -52,6 +52,13 @@ pairwise Edlib alignment, including semi-global alignment at template
 boundaries. The raw overhang outside the template remains available to the
 terminal caller.
 
+Early reads from a long tandem repeat can agree on the same wrong copy.
+For large tigs, a bounded sample of unique placements from separate layout
+windows cross-checks the early offset. Short read anchors propose a different
+origin within a bounded search, and full read overlaps in multiple windows
+confirm it. Short or sparse tigs and offsets already resolved by joint rescue
+retain their existing paths.
+
 Offset rescue separates **proposing a locus** from **accepting it**. Internal
 and template anchors help when a read only partially overlaps the template.
 Shared overlap scoring tests whether an origin explains multiple molecules
@@ -76,6 +83,17 @@ has enough depth, pooling within a tier restores useful coverage without
 letting abundance in another technology override its priority. Sparse votes
 remain useful in low coverage, and a length of one for a completely
 unsupported run preserves the template without inventing an expansion.
+
+An incorrect offset can leave a long stretch with no observed lengths even
+though the layout predicts coverage there. Expanding each of those runs to
+one base can substantially shorten the draft and compromise end extension.
+After repeat refinement, the truncation guard compares long evidence gaps
+with placement intervals in the inferred coordinate system. It stops the run
+before publishing output if an emitted stretch of at least 50,000 unsupported
+runs has three or more eligible unique placements covering every run. Failed
+HPC alignments count toward expected depth. This gives the check independent
+evidence of where support should exist and preserves the usual fallback in
+genuinely sparse regions.
 
 Matching HPC columns supply length observations. Local error filtering
 allows clean portions of an imperfect read to contribute without letting a

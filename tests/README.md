@@ -124,9 +124,12 @@ decisive higher tier still wins over more numerous lower-tier observations.
 reads overhanging both template ends. The second has five agreeing reads,
 one offset outlier, and one uninformative read; the third has no unique reads.
 The fourth has two noisy reads in different tiers and no long exact anchors.
-Both full-package and region
-modes must finish with `--no-extend-ends`. No external genome data is needed.
-
+Both full-package and region modes must finish with `--no-extend-ends`.
+Additional fixtures verify that independent layout windows can replace an
+incorrect early offset and that one outlying window cannot displace it.
+The `core` suite checks the truncation guard at its length and depth thresholds,
+including adjacent placement intervals, a shortened gap, and an interruption
+in expected coverage. These tests use synthetic data.
 
 Terminal regressions also cover reads ending at the template edge without any
 overhang, default two-molecule extension versus one-molecule rejection and an

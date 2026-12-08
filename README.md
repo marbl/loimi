@@ -79,17 +79,21 @@ internal crop edge does not qualify for end extension.
 
 ### Offset calculation and read alignment
 
-Each tig's template can start inside the packaged layout. Loimi aligns HPC
-reads to infer the layout coordinate of template position zero, then subtracts
-that offset from each read's placement. It first looks for agreement among
-uniquely placed reads. If that fails, it tries internal and template anchors
-and scores candidate origins against their predicted read overlaps. In the
-final rescue, competing alignment locations can be compared across reads.
-Sparse cases can use fewer supporting reads when the evidence distinguishes
-the placement. If an exact repeat's final candidates all agree on phase,
-Loimi can choose a contained copy supported by at least three independent
-molecules in one tier even when the votes split across repeat copies.
-An unresolved offset fails the tig.
+Loimi aligns HPC reads to infer the layout coordinate of template position
+zero. It subtracts this signed offset from each read's placement. It first
+looks for agreement among uniquely placed reads. For templates of at least
+262,144 runs with enough unique reads, Loimi cross-checks the initial offset
+using up to four reads in each of four layout windows. A replacement must
+pass read-overlap checks in at least two windows and at least three quarters
+of the informative windows.
+
+If the initial anchors fail, Loimi compares candidate offsets against
+layout-constrained read overlaps. Rescue can use multiply placed reads
+without changing their voting eligibility. Sparse cases can use fewer
+supporting reads when those reads distinguish the placement. In an exact
+repeat, candidates that agree on phase can resolve to a contained copy
+supported by at least three independent molecules in one tier. An unresolved
+offset stops the run.
 
 Reads that cross the template boundary are aligned to its overlapping portion
 and clipped at run boundaries. Those overhangs can later support extension.
@@ -117,7 +121,12 @@ The preferred depth is five (`--min-run-support`). `--unique-only` excludes
 multiply placed votes. Uniqueness is based on the stored placement count and
 distinct occurrences in the package. A repeat placement can still help infer
 the offset even when it cannot vote. A run without evidence defaults to one
-base (`--missing-run one`), or fails with `--missing-run error`.
+base (`--missing-run one`), or fails with `--missing-run error`. Loimi also
+stops before publishing output if at least 50,000 consecutive runs have no length
+evidence despite at least three eligible unique placements predicted to
+cover each run. Reads that failed HPC alignment still count toward expected
+coverage. This check applies only to the emitted draft region. The error
+reports the tig and a zero-based, half-open interval in HPC template coordinates.
 
 The empirical call is the most common run length. Ties favor the length with
 the lowest total absolute distance to the observations, then the shorter

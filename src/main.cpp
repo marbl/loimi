@@ -2,6 +2,7 @@
 // Pipeline: package prepass -> per-tig offset -> batched HPC votes -> expansion
 // -> optional raw alignment/polish -> optional final-reference CRAM export.
 #include "core.hpp"
+#include "coverage_guard.hpp"
 #include "hp_refinement.hpp"
 #include "repeat_refinement.hpp"
 #include "hp_flanks.hpp"
@@ -13,6 +14,7 @@
 #include "tgTig.H"
 #include "files.H"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cmath>
@@ -131,20 +133,258 @@ static std::string template_for(tgTig &tig, const std::map<std::string, std::str
   }
   return ref;
 }
+enum class OffsetMethod { WholeRead, Internal, TemplateAnchor, Layout, LocalLayout, Spatial };
 struct Offset {
   int64_t value = 0;
   size_t attempted = 0, placed = 0, validated = 0;
   bool sparse = false;
-  bool internal = false;
-  bool template_anchors = false;
-  bool layout_rescue = false;
   size_t repeat_period = 0;
-  bool local_drift = false;
+  OffsetMethod method = OffsetMethod::WholeRead;
+
+  bool is_layout_rescue() const {
+    return method == OffsetMethod::Layout || method == OffsetMethod::LocalLayout;
+  }
+
+  const char *diagnostic_method() const {
+    switch (method) {
+    case OffsetMethod::Spatial:
+      return "SPATIAL_VALIDATION";
+    case OffsetMethod::TemplateAnchor:
+      return "TEMPLATE_ANCHOR";
+    case OffsetMethod::LocalLayout:
+      return "LOCAL_LAYOUT";
+    case OffsetMethod::Layout:
+      return repeat_period ? "REPEAT_LAYOUT" : "LAYOUT_OVERLAP";
+    case OffsetMethod::Internal:
+      return "INTERNAL_OVERLAP";
+    case OffsetMethod::WholeRead:
+      return sparse ? "SPARSE" : "VALIDATED";
+    }
+    throw std::logic_error("Unknown offset method");
+  }
 };
+
+// Keep terminal clipping near the predicted locus when the evidence used
+// to establish the origin could otherwise tie at another repeat copy.
+static BoundaryAlignment align_offset_boundary(const Offset &offset, const Work &w,
+                                               const std::string &query, const std::string &target,
+                                               double max_error) {
+  if (offset.repeat_period)
+    return align_repeat_boundary(query, target, w.boundary_left, w.boundary_right,
+                                 w.predicted_query_begin, offset.repeat_period, max_error);
+  if (offset.method == OffsetMethod::TemplateAnchor)
+    return align_marker_boundary(query, target, w.boundary_left, w.boundary_right,
+                                 w.predicted_query_begin, max_error);
+  if (offset.method == OffsetMethod::LocalLayout)
+    return align_layout_boundary(query, target, w.boundary_left, w.boundary_right,
+                                 w.predicted_query_begin, offset_local_span, max_error);
+  return align_boundary(query, target, w.boundary_left, w.boundary_right, max_error);
+}
+
+static std::string offset_query(const Work &w) {
+  const auto &a = w.a;
+  return encode(a.bases().substr(a.clip_left, a.bases().size() - a.clip_left - a.clip_right)).bases;
+}
+
+using OffsetSeedRank = std::tuple<int, bool, size_t, uint32_t>;
+static OffsetSeedRank offset_seed_rank(int tier, uint32_t id, size_t begin, size_t end,
+                                       size_t layout_length, size_t template_length) {
+  size_t margin = layout_length > template_length ? layout_length - template_length : 0;
+  return {tier, begin < margin || end > template_length, begin, id};
+}
+
+static constexpr size_t offset_seed_limit = 32;
+using OffsetIdSample = std::set<std::pair<uint64_t, uint32_t>>;
+static uint32_t add_offset_sample(OffsetIdSample &sample, uint32_t id) {
+  sample.emplace(offset_sample_key(id), id);
+  if (sample.size() <= 64)
+    return 0;
+  auto worst = std::prev(sample.end());
+  auto removed = worst->second;
+  sample.erase(worst);
+  return removed;
+}
+
+// A small sample from separated layout windows is independent of the
+// left-biased origin search. Use the same sample in full and regional runs.
+static constexpr size_t spatial_radius = 65536;
+struct OffsetWindowSample {
+  using Rank = std::tuple<int, size_t, uint32_t>; // Tier, distance from window center, ID.
+  static constexpr size_t windows = 4, reads_per_window = 4;
+  size_t layout_length;
+  size_t template_length;
+  std::array<std::set<Rank>, windows> ranks;
+
+  // Return an evicted ID (possibly id itself), or zero if nothing was evicted.
+  uint32_t add(uint32_t id, int tier, size_t begin, size_t end) {
+    if (template_length < windows * spatial_radius || end - begin < 4096)
+      return id;
+    const size_t width = (layout_length + windows - 1) / windows;
+    auto mid = begin + (end - begin) / 2;
+    auto window = std::min(mid / width, windows - 1);
+    auto center = window * width + width / 2;
+    auto &group = ranks[window];
+    group.emplace(tier, mid > center ? mid - center : center - mid, id);
+    if (group.size() <= reads_per_window)
+      return 0;
+    auto worst = std::prev(group.end());
+    uint32_t removed = std::get<2>(*worst);
+    group.erase(worst);
+    return removed;
+  }
+
+  bool contains(uint32_t id) const {
+    for (const auto &group : ranks)
+      for (const auto &rank : group)
+        if (std::get<2>(rank) == id)
+          return true;
+    return false;
+  }
+};
+
+static Offset validate_spatial_offset(const Offset &initial, const OffsetWindowSample &sample,
+                                      const std::vector<Work> &reads, const std::string &ref,
+                                      double max_error) {
+  // Exact-copy and overlap rescues already use different evidence and
+  // clipping rules. This check protects the fast unique-read paths.
+  if (initial.sparse || initial.is_layout_rescue() || ref.size() < sample.windows * spatial_radius)
+    return initial;
+  std::map<uint32_t, const Work *> chosen;
+  for (const auto &w : reads)
+    if (w.unique && w.reason.empty() && sample.contains(w.a.id))
+      chosen.emplace(w.a.id, &w);
+
+  struct Window {
+    int64_t value;
+    std::vector<std::pair<const Work *, int64_t>> votes;
+  };
+  std::vector<Window> windows;
+  std::vector<int64_t> origins;
+  std::set<std::string> seen;
+  size_t attempted = 0;
+  for (const auto &group : sample.ranks) {
+    std::vector<int64_t> estimates;
+    Window evidence{};
+    for (const auto &[tier, distance, id] : group) {
+      const auto &w = *chosen.at(id);
+      if (!seen.insert(offset_molecule(w.a.name, id)).second)
+        continue;
+      auto q = offset_query(w);
+      if (q.size() < 4096)
+        continue;
+      q.resize(4096);
+      const int64_t predicted = int64_t(w.hbegin) - initial.value;
+      const int64_t lo = std::max<int64_t>(0, predicted - int64_t(spatial_radius));
+      const int64_t hi =
+          std::min<int64_t>(ref.size(), predicted + int64_t(spatial_radius) + int64_t(q.size()));
+      if (hi - lo < int64_t(q.size()))
+        continue;
+      ++attempted;
+      auto pos = locate(q, ref.substr(lo, hi - lo), max_error);
+      if (pos >= 0) {
+        auto origin = int64_t(w.hbegin) - (lo + pos);
+        estimates.push_back(origin);
+        evidence.votes.emplace_back(&w, origin);
+      }
+    }
+    try {
+      evidence.value = offset_cluster(std::move(estimates), 2);
+      origins.push_back(evidence.value);
+      windows.push_back(std::move(evidence));
+    } catch (const std::runtime_error &) {
+      // Uninformative or internally conflicting windows cannot vote.
+    }
+  }
+  int64_t alternative;
+  try {
+    alternative = offset_cluster(std::move(origins), 2);
+  } catch (const std::runtime_error &) {
+    return initial;
+  }
+  if (std::abs(alternative - initial.value) <= offset_local_span)
+    return initial;
+
+  // Confirm the alternative on complete predicted overlaps. A 4-kb
+  // match can propose an origin but cannot accept it by itself.
+  size_t validated_windows = 0, validated_reads = 0;
+  for (const auto &window : windows) {
+    if (std::abs(window.value - alternative) > 20)
+      continue;
+    size_t count = 0;
+    for (const auto &[w, estimate] : window.votes)
+      if (std::abs(estimate - alternative) <= 20 &&
+          score_offset_overlap_local(offset_query(*w), ref, w->hbegin, w->hend, alternative,
+                                     max_error)
+              .overlap)
+        ++count;
+    if (count >= 2) {
+      ++validated_windows;
+      validated_reads += count;
+    }
+  }
+  if (validated_windows < 2 || validated_windows * 4 < windows.size() * 3)
+    return initial;
+  std::cerr << "offset validation: replacing " << initial.value << " with " << alternative << " ("
+            << validated_reads << " reads across " << validated_windows << " of " << windows.size()
+            << " informative windows)" << '\n';
+  Offset result;
+  result.value = alternative;
+  result.attempted = attempted;
+  result.placed = result.validated = validated_reads;
+  result.method = OffsetMethod::Spatial;
+  return result;
+}
+
 using OffsetQueryKey = std::tuple<uint32_t, bool, size_t, size_t>;
 static OffsetQueryKey offset_query_key(const Work &w) {
   return {w.a.id, w.a.reverse, w.a.clip_left, w.a.clip_right};
 }
+// Use the same placement rows for all joint votes. An exact period permits
+// reuse only when the entire read window and reference phase match.
+static void score_offset_rows(std::vector<OffsetRow> &rows, const std::vector<Work> &work,
+                              const std::vector<size_t> &selected,
+                              const std::vector<int64_t> &candidates, const std::string &ref,
+                              double max_error, OffsetMethod method, size_t period = 0) {
+  using ScoreKey = std::tuple<OffsetQueryKey, size_t, size_t>;
+  std::map<ScoreKey, OffsetScore> cache;
+  rows.resize(selected.size());
+  auto score =
+      method == OffsetMethod::LocalLayout ? score_offset_overlap_local : score_offset_overlap;
+  for (size_t i = 0; i < selected.size(); ++i) {
+    const auto &w = work[selected[i]];
+    auto q = offset_query(w);
+    auto &row = rows[i];
+    row.molecule = offset_molecule(w.a.name, w.a.id);
+    row.tier = w.a.tier;
+    row.unique = w.unique;
+    row.scores.clear();
+    row.scores.reserve(candidates.size());
+    for (auto origin : candidates) {
+      int64_t begin = int64_t(w.hbegin) - origin;
+      int64_t end = int64_t(w.hend) - origin;
+      if (period && begin >= 0 && end <= int64_t(ref.size())) {
+        ScoreKey key{offset_query_key(w), size_t(begin) % period, size_t(end - begin)};
+        auto [it, inserted] = cache.try_emplace(key);
+        if (inserted)
+          it->second = score(q, ref, w.hbegin, w.hend, origin, max_error);
+        row.scores.push_back(it->second);
+      } else {
+        row.scores.push_back(score(q, ref, w.hbegin, w.hend, origin, max_error));
+      }
+    }
+  }
+}
+
+static Offset joint_result(Offset result, const OffsetChoice &choice, size_t attempted,
+                           OffsetMethod method) {
+  result.value = choice.value;
+  result.attempted = attempted;
+  result.placed = result.validated = choice.support;
+  result.repeat_period = choice.repeat_period;
+  result.method = method;
+  return result;
+}
+
 // Compare tied sequence loci using the layout-predicted read windows.
 // Exact repeats may compress equivalent hypotheses to the established extrema.
 static OffsetChoice sequence_offset_choice(const std::vector<Work> &work,
@@ -159,9 +399,7 @@ static OffsetChoice sequence_offset_choice(const std::vector<Work> &work,
     query_groups[offset_query_key(work[i])].push_back(i);
   for (const auto &[key, placements] : query_groups) {
     const auto &w = work[placements.front()];
-    auto q = encode(w.a.bases().substr(w.a.clip_left,
-                                       w.a.bases().size() - w.a.clip_left - w.a.clip_right))
-                 .bases;
+    auto q = offset_query(w);
     std::vector<int64_t> starts;
     for (auto i : placements)
       starts.push_back(int64_t(work[i].hbegin));
@@ -203,31 +441,8 @@ static OffsetChoice sequence_offset_choice(const std::vector<Work> &work,
       }
     auto candidates = offset_candidates(evidence, tiers);
     std::vector<OffsetRow> rows;
-    // Fully contained placements shifted by an exact template period score
-    // identical query/reference strings. Cache only that provable case;
-    // clipped edge placements retain their individual alignment checks.
-    using ScoreKey = std::tuple<OffsetQueryKey, size_t, size_t>;
-    std::map<ScoreKey, OffsetScore> score_cache;
-    for (auto i : selected) {
-      const auto &w = work[i];
-      auto q = encode(w.a.bases().substr(w.a.clip_left,
-                                         w.a.bases().size() - w.a.clip_left - w.a.clip_right))
-                   .bases;
-      OffsetRow row{offset_molecule(w.a.name, w.a.id), w.a.tier, w.unique, {}};
-      for (auto origin : candidates) {
-        int64_t b = int64_t(w.hbegin) - origin, e = int64_t(w.hend) - origin;
-        if (period && b >= 0 && e <= int64_t(ref.size())) {
-          ScoreKey key{offset_query_key(w), size_t(b) % period, size_t(e - b)};
-          auto [it, inserted] = score_cache.try_emplace(key);
-          if (inserted)
-            it->second = score_offset_overlap_local(q, ref, w.hbegin, w.hend, origin, max_error);
-          row.scores.push_back(it->second);
-        } else
-          row.scores.push_back(
-              score_offset_overlap_local(q, ref, w.hbegin, w.hend, origin, max_error));
-      }
-      rows.push_back(std::move(row));
-    }
+    score_offset_rows(rows, work, selected, candidates, ref, max_error, OffsetMethod::LocalLayout,
+                      period);
     auto choice = choose_joint_offset(candidates, rows, ref,
                                       period ? OffsetSupportPolicy::Established
                                              : OffsetSupportPolicy::SparseRescue,
@@ -246,109 +461,148 @@ static OffsetChoice sequence_offset_choice(const std::vector<Work> &work,
   throw std::runtime_error("No supported sequence proposals");
 }
 
+static bool try_unique_offset(const std::vector<Work> &work, const std::vector<size_t> &seeds,
+                              const std::string &ref, double max_error, Offset &out) {
+  std::vector<int64_t> estimates;
+  for (size_t i : seeds) {
+    if (out.attempted == offset_seed_limit)
+      break;
+    ++out.attempted;
+    auto &w = work[i];
+    auto q = offset_query(w);
+    auto pos = locate(q, ref, max_error);
+    if (pos < 0)
+      continue;
+    estimates.push_back(int64_t(w.hbegin) - pos);
+    out.placed = estimates.size();
+    if (out.sparse || estimates.size() < 6)
+      continue;
+    size_t split = estimates.size() / 2;
+    try {
+      auto first = offset_cluster({estimates.begin(), estimates.begin() + split});
+      auto second = offset_cluster({estimates.begin() + split, estimates.end()});
+      if (std::abs(first - second) > 20)
+        continue;
+      out.value = offset_cluster(estimates);
+      out.validated = 0;
+      for (size_t j = split; j < estimates.size(); ++j)
+        out.validated += std::abs(estimates[j] - out.value) <= 20;
+      if (out.validated >= 3)
+        return true;
+    } catch (const std::runtime_error &) {
+    }
+  }
+  if (out.sparse && !estimates.empty()) {
+    try {
+      out.value = offset_cluster(estimates, 1);
+      return true;
+    } catch (const std::runtime_error &) {
+      // Sparse layouts can also contain reads overhanging both template ends.
+    }
+  }
+  // Preserve the established fast path exactly. Only unresolved offsets use
+  // internal anchors; retain bounded scratch and count each read once.
+  std::vector<std::vector<int64_t>> anchors;
+  size_t limit = std::min(offset_seed_limit, seeds.size());
+  for (size_t j = 0; j < limit; ++j) {
+    auto &w = work[seeds[j]];
+    auto q = offset_query(w);
+    anchors.push_back(internal_offsets(q, ref, int64_t(w.hbegin)));
+  }
+  try {
+    // Small informative samples must tolerate the outliers allowed by the
+    // 75% agreement rule. Count independent reads, never individual chunks.
+    size_t informative = std::count_if(anchors.begin(), anchors.end(),
+                                       [](const auto &read) { return !read.empty(); });
+    size_t required =
+        out.sparse ? 1 : std::max<size_t>(3, std::min<size_t>(6, (3 * informative + 3) / 4));
+    auto candidate = internal_offset_cluster(anchors, required);
+    size_t validated = 0;
+    for (size_t j = 0; j < limit; ++j) {
+      if (std::none_of(anchors[j].begin(), anchors[j].end(),
+                       [&](int64_t x) { return std::abs(x - candidate) <= 20; }))
+        continue;
+      auto &w = work[seeds[j]];
+      auto q = offset_query(w);
+      if (validate_offset_overlap(q, ref, w.hbegin, w.hend, candidate, max_error))
+        ++validated;
+    }
+    if (validated >= (out.sparse ? 1u : 3u)) {
+      out.value = candidate;
+      out.method = OffsetMethod::Internal;
+      out.validated = validated;
+      out.placed = std::count_if(anchors.begin(), anchors.end(), [&](const auto &read) {
+        return std::any_of(read.begin(), read.end(),
+                           [&](int64_t x) { return std::abs(x - candidate) <= 20; });
+      });
+      std::cerr << "offset rescue: internal anchors, offset " << candidate
+                << ", validated overlaps " << validated << '\n';
+      return true;
+    }
+  } catch (const std::runtime_error &) {
+    // Do not guess an offset when internal evidence is weak or contradictory.
+  }
+  return false;
+}
+
+// Short template-unique markers can distinguish nearly periodic copies
+// after the shared overlap vote fails.
+static bool try_marker_offset(const std::vector<Work> &work, const std::vector<size_t> &seeds,
+                              const std::string &ref, double max_error, Offset &out) {
+  if (seeds.empty())
+    return false;
+  const auto anchors = template_offset_anchors(ref);
+  std::vector<OffsetAnchorRow> marker_rows;
+  const size_t limit = std::min(offset_seed_limit, seeds.size());
+  for (size_t j = 0; j < limit && !anchors.empty(); ++j) {
+    const auto &w = work[seeds[j]];
+    auto q = offset_query(w);
+    marker_rows.push_back({offset_molecule(w.a.name, w.a.id), w.a.tier,
+                           template_anchor_offsets(q, anchors, int64_t(w.hbegin))});
+  }
+  try {
+    auto choice = choose_template_anchor_offset(marker_rows, out.sparse ? 1 : 2);
+    std::set<std::string> validated;
+    for (size_t j = 0; j < limit; ++j) {
+      const auto &w = work[seeds[j]];
+      auto q = offset_query(w);
+      if (validate_offset_overlap(q, ref, w.hbegin, w.hend, choice.value, max_error))
+        validated.insert(offset_molecule(w.a.name, w.a.id));
+    }
+    if (validated.size() >= (out.sparse ? 1u : 3u)) {
+      out.value = choice.value;
+      out.method = OffsetMethod::TemplateAnchor;
+      out.placed = choice.support;
+      out.validated = validated.size();
+      std::cerr << "offset rescue: unique template anchors, offset " << out.value
+                << ", anchored molecules " << choice.support << ", tier " << choice.tier
+                << ", validated overlaps " << out.validated << '\n';
+      return true;
+    }
+  } catch (const std::runtime_error &) {
+    // Keep failing on missing, conflicting or insufficient independent markers.
+  }
+  return false;
+}
+
 enum class OffsetScope { AllTiers, UniquePrepass };
-static Offset infer_offset(std::vector<Work> &work, size_t layout_length, const std::string &ref,
-                           double max_error, size_t eligible_count = SIZE_MAX,
-                           bool rescue_only = false, OffsetScope scope = OffsetScope::AllTiers) {
+static Offset infer_offset(const std::vector<Work> &work, size_t layout_length,
+                           const std::string &ref, double max_error,
+                           size_t eligible_count = SIZE_MAX, bool rescue_only = false,
+                           OffsetScope scope = OffsetScope::AllTiers) {
   std::vector<size_t> seeds;
   for (size_t i = 0; i < work.size(); ++i)
     if (work[i].reason.empty() && work[i].unique)
       seeds.push_back(i);
-  size_t margin = layout_length > ref.size() ? layout_length - ref.size() : 0;
   auto rank = [&](size_t i) {
-    auto &w = work[i];
-    return std::make_tuple(w.a.tier, w.hbegin < margin || w.hend > ref.size(), w.hbegin, w.a.id);
+    const auto &w = work[i];
+    return offset_seed_rank(w.a.tier, w.a.id, w.hbegin, w.hend, layout_length, ref.size());
   };
   std::sort(seeds.begin(), seeds.end(), [&](size_t a, size_t b) { return rank(a) < rank(b); });
   Offset out;
   out.sparse = (eligible_count == SIZE_MAX ? seeds.size() : eligible_count) < 6;
-  std::vector<int64_t> estimates;
-  if (!rescue_only) {
-    for (size_t i : seeds) {
-      if (out.attempted == 32)
-        break;
-      ++out.attempted;
-      auto &w = work[i];
-      auto q = encode(w.a.bases().substr(w.a.clip_left,
-                                         w.a.bases().size() - w.a.clip_left - w.a.clip_right))
-                   .bases;
-      auto pos = locate(q, ref, max_error);
-      if (pos < 0)
-        continue;
-      estimates.push_back(int64_t(w.hbegin) - pos);
-      out.placed = estimates.size();
-      if (out.sparse || estimates.size() < 6)
-        continue;
-      size_t split = estimates.size() / 2;
-      try {
-        auto first = offset_cluster({estimates.begin(), estimates.begin() + split});
-        auto second = offset_cluster({estimates.begin() + split, estimates.end()});
-        if (std::abs(first - second) > 20)
-          continue;
-        out.value = offset_cluster(estimates);
-        out.validated = 0;
-        for (size_t j = split; j < estimates.size(); ++j)
-          out.validated += std::abs(estimates[j] - out.value) <= 20;
-        if (out.validated >= 3)
-          return out;
-      } catch (const std::runtime_error &) {
-      }
-    }
-    if (out.sparse && !estimates.empty()) {
-      try {
-        out.value = offset_cluster(estimates, 1);
-        return out;
-      } catch (const std::runtime_error &) {
-        // Sparse layouts can also contain reads overhanging both template ends.
-      }
-    }
-    // Preserve the established fast path exactly. Only unresolved offsets use
-    // internal anchors; retain bounded scratch and count each read once.
-    std::vector<std::vector<int64_t>> anchors;
-    size_t limit = std::min<size_t>(32, seeds.size());
-    for (size_t j = 0; j < limit; ++j) {
-      auto &w = work[seeds[j]];
-      auto q = encode(w.a.bases().substr(w.a.clip_left,
-                                         w.a.bases().size() - w.a.clip_left - w.a.clip_right))
-                   .bases;
-      anchors.push_back(internal_offsets(q, ref, int64_t(w.hbegin)));
-    }
-    try {
-      // Small informative samples must tolerate the outliers allowed by the
-      // 75% agreement rule. Count independent reads, never individual chunks.
-      size_t informative = std::count_if(anchors.begin(), anchors.end(),
-                                         [](const auto &read) { return !read.empty(); });
-      size_t required =
-          out.sparse ? 1 : std::max<size_t>(3, std::min<size_t>(6, (3 * informative + 3) / 4));
-      auto candidate = internal_offset_cluster(anchors, required);
-      size_t validated = 0;
-      for (size_t j = 0; j < limit; ++j) {
-        if (std::none_of(anchors[j].begin(), anchors[j].end(),
-                         [&](int64_t x) { return std::abs(x - candidate) <= 20; }))
-          continue;
-        auto &w = work[seeds[j]];
-        auto q = encode(w.a.bases().substr(w.a.clip_left,
-                                           w.a.bases().size() - w.a.clip_left - w.a.clip_right))
-                     .bases;
-        if (validate_offset_overlap(q, ref, w.hbegin, w.hend, candidate, max_error))
-          ++validated;
-      }
-      if (validated >= (out.sparse ? 1u : 3u)) {
-        out.value = candidate;
-        out.internal = true;
-        out.validated = validated;
-        out.placed = std::count_if(anchors.begin(), anchors.end(), [&](const auto &read) {
-          return std::any_of(read.begin(), read.end(),
-                             [&](int64_t x) { return std::abs(x - candidate) <= 20; });
-        });
-        std::cerr << "offset rescue: internal anchors, offset " << candidate
-                  << ", validated overlaps " << validated << '\n';
-        return out;
-      }
-    } catch (const std::runtime_error &) {
-      // Do not guess an offset when internal evidence is weak or contradictory.
-    }
-  }
+  if (!rescue_only && try_unique_offset(work, seeds, ref, max_error, out))
+    return out;
   // Final rescue: known placements from each technology, including non-unique
   // ones, can anchor the coordinate transform without gaining consensus votes.
   std::map<int, std::vector<size_t>> tiers;
@@ -369,21 +623,15 @@ static Offset infer_offset(std::vector<Work> &work, size_t layout_length, const 
   auto relative_origins = [&](const Work &w) -> const std::vector<int64_t> & {
     auto [it, inserted] = discovery_cache.try_emplace(offset_query_key(w));
     if (inserted) {
-      auto q = encode(w.a.bases().substr(w.a.clip_left,
-                                         w.a.bases().size() - w.a.clip_left - w.a.clip_right))
-                   .bases;
+      auto q = offset_query(w);
       it->second = discover_offsets(q, ref, 0, max_error);
     }
     return it->second;
   };
   for (auto &[tier, indices] : tiers) {
-    std::set<std::pair<uint64_t, uint32_t>> sample;
-    for (auto i : indices) {
-      auto id = work[i].a.id;
-      sample.emplace(offset_sample_key(id), id);
-      if (sample.size() > 64)
-        sample.erase(std::prev(sample.end()));
-    }
+    OffsetIdSample sample;
+    for (auto i : indices)
+      add_offset_sample(sample, work[i].a.id);
     for (auto i : indices) {
       auto &w = work[i];
       if (!sample.count({offset_sample_key(w.a.id), w.a.id}))
@@ -401,94 +649,28 @@ static Offset infer_offset(std::vector<Work> &work, size_t layout_length, const 
   // Only one read's compressed sequence exists at a time; the persistent matrix
   // is bounded by sampled placements x 128 candidate loci, not chromosome size.
   auto candidates = offset_candidates(evidence, evidence_tiers);
+  // Fixed endpoints go first. If they disagree, score the same hypotheses
+  // with bounded endpoint freedom and retain those rows for sparse rescue.
   std::vector<OffsetRow> rows;
-  for (auto i : selected) {
-    auto &w = work[i];
-    auto q = encode(w.a.bases().substr(w.a.clip_left,
-                                       w.a.bases().size() - w.a.clip_left - w.a.clip_right))
-                 .bases;
-    OffsetRow row{offset_molecule(w.a.name, w.a.id), w.a.tier, w.unique, {}};
-    for (auto candidate : candidates)
-      row.scores.push_back(score_offset_overlap(q, ref, w.hbegin, w.hend, candidate, max_error));
-    rows.push_back(std::move(row));
-  }
-  try {
-    OffsetChoice choice;
+  score_offset_rows(rows, work, selected, candidates, ref, max_error, OffsetMethod::Layout);
+  for (auto method : {OffsetMethod::Layout, OffsetMethod::LocalLayout}) {
     try {
-      choice = choose_joint_offset(candidates, rows, ref);
-    } catch (const std::runtime_error &) {
-      // Fixed endpoints can turn small layout drift into apparent disagreement
-      // between repeat copies. Retry the same candidates, tiers and thresholds
-      // with bounded endpoint freedom, only after the original vote fails.
-      for (size_t j = 0; j < selected.size(); ++j) {
-        auto &w = work[selected[j]];
-        auto q = encode(w.a.bases().substr(w.a.clip_left,
-                                           w.a.bases().size() - w.a.clip_left - w.a.clip_right))
-                     .bases;
-        for (size_t k = 0; k < candidates.size(); ++k)
-          rows[j].scores[k] =
-              score_offset_overlap_local(q, ref, w.hbegin, w.hend, candidates[k], max_error);
-      }
-      choice = choose_joint_offset(candidates, rows, ref);
-      out.local_drift = true;
+      if (method == OffsetMethod::LocalLayout)
+        score_offset_rows(rows, work, selected, candidates, ref, max_error, method);
+      auto choice = choose_joint_offset(candidates, rows, ref);
+      std::cerr << "offset joint rescue: offset=" << choice.value << " support=" << choice.support
+                << " informative=" << choice.informative << " runner_up=" << choice.runner_up
+                << " candidates=" << candidates.size() << " tier=" << choice.tier
+                << " local_drift=" << (method == OffsetMethod::LocalLayout)
+                << " repeat_period=" << choice.repeat_period << '\n';
+      return joint_result(out, choice, selected.size(), method);
+    } catch (const std::runtime_error &e) {
+      if (method == OffsetMethod::LocalLayout)
+        std::cerr << "offset joint rescue: " << e.what() << '\n';
     }
-    out.value = choice.value;
-    out.layout_rescue = true;
-    out.repeat_period = choice.repeat_period;
-    out.attempted = selected.size();
-    out.placed = out.validated = choice.support;
-    std::cerr << "offset joint rescue: offset=" << choice.value << " support=" << choice.support
-              << " informative=" << choice.informative << " runner_up=" << choice.runner_up
-              << " candidates=" << candidates.size() << " tier=" << choice.tier
-              << " local_drift=" << out.local_drift << " repeat_period=" << choice.repeat_period
-              << '\n';
+  }
+  if (try_marker_offset(work, seeds, ref, max_error, out))
     return out;
-  } catch (const std::runtime_error &e) {
-    std::cerr << "offset joint rescue: " << e.what() << '\n';
-  }
-  // Last, sequence-specific rescue for nearly periodic templates: the long
-  // read-derived chunks above can miss a short distinguishing template marker.
-  // Preserve every existing successful offset; run this only after both joint
-  // scoring passes fail. Exact template/read uniqueness is not a softened
-  // repeat-period test, and overlapping marker windows remain one molecule.
-  if (!seeds.empty()) {
-    const auto anchors = template_offset_anchors(ref);
-    std::vector<OffsetAnchorRow> marker_rows;
-    const size_t limit = std::min<size_t>(32, seeds.size());
-    for (size_t j = 0; j < limit && !anchors.empty(); ++j) {
-      const auto &w = work[seeds[j]];
-      auto q = encode(w.a.bases().substr(w.a.clip_left,
-                                         w.a.bases().size() - w.a.clip_left - w.a.clip_right))
-                   .bases;
-      marker_rows.push_back({offset_molecule(w.a.name, w.a.id), w.a.tier,
-                             template_anchor_offsets(q, anchors, int64_t(w.hbegin))});
-    }
-    try {
-      auto choice = choose_template_anchor_offset(marker_rows, out.sparse ? 1 : 2);
-      std::set<std::string> validated;
-      for (size_t j = 0; j < limit; ++j) {
-        const auto &w = work[seeds[j]];
-        auto q = encode(w.a.bases().substr(w.a.clip_left,
-                                           w.a.bases().size() - w.a.clip_left - w.a.clip_right))
-                     .bases;
-        if (validate_offset_overlap(q, ref, w.hbegin, w.hend, choice.value, max_error))
-          validated.insert(offset_molecule(w.a.name, w.a.id));
-      }
-      if (validated.size() >= (out.sparse ? 1u : 3u)) {
-        out.value = choice.value;
-        out.internal = true;
-        out.template_anchors = true;
-        out.placed = choice.support;
-        out.validated = validated.size();
-        std::cerr << "offset rescue: unique template anchors, offset " << out.value
-                  << ", anchored molecules " << choice.support << ", tier " << choice.tier
-                  << ", validated overlaps " << out.validated << '\n';
-        return out;
-      }
-    } catch (const std::runtime_error &) {
-      // Keep failing on missing, conflicting or insufficient independent markers.
-    }
-  }
   // Sparse layouts already permit one uniquely placed whole-read anchor.
   // An enclosing read may only supply a clipped overlap; do not let a
   // conflicting non-unique placement veto that same sparse unique evidence.
@@ -501,14 +683,11 @@ static Offset infer_offset(std::vector<Work> &work, size_t layout_length, const 
         unique_rows.push_back(row);
     try {
       auto choice = choose_joint_offset(candidates, unique_rows, ref);
-      out.value = choice.value;
-      out.layout_rescue = true;
-      out.local_drift = true; // rows hold the failure-only local-overlap scores.
-      out.attempted = selected.size();
-      out.placed = out.validated = choice.support;
-      std::cerr << "offset rescue: sparse unique overlaps, offset " << out.value
+      // Keep local-overlap clipping for this established sparse fallback.
+      choice.repeat_period = 0;
+      std::cerr << "offset rescue: sparse unique overlaps, offset " << choice.value
                 << ", supporting molecules " << choice.support << ", tier " << choice.tier << '\n';
-      return out;
+      return joint_result(out, choice, selected.size(), OffsetMethod::LocalLayout);
     } catch (const std::runtime_error &) {
       // Unique evidence can itself be ambiguous; keep that failure explicit.
     }
@@ -523,13 +702,9 @@ static Offset infer_offset(std::vector<Work> &work, size_t layout_length, const 
       try {
         auto choice = sequence_offset_choice(work, selected, ref, layout_length, period, max_error,
                                              short_anchors);
-        out.value = choice.value;
-        out.layout_rescue = true;
-        out.local_drift = !choice.repeat_period;
-        out.repeat_period = choice.repeat_period;
-        out.attempted = selected.size();
-        out.placed = out.validated = choice.support;
-        return out;
+        return joint_result(out, choice, selected.size(),
+                            choice.repeat_period ? OffsetMethod::Layout
+                                                 : OffsetMethod::LocalLayout);
       } catch (const std::runtime_error &e) {
         std::cerr << "offset sequence rescue: " << e.what() << '\n';
       }
@@ -538,8 +713,8 @@ static Offset infer_offset(std::vector<Work> &work, size_t layout_length, const 
   throw std::runtime_error(
       "Cannot infer reliable template offset: " + std::to_string(seeds.size()) +
       " unique eligible placements, " + std::to_string(out.attempted) + " initial read attempts, " +
-      std::to_string(estimates.size()) + " successful initial locations, " +
-      std::to_string(rows.size()) + " joint-rescue placement rows");
+      std::to_string(out.placed) + " successful initial locations, " + std::to_string(rows.size()) +
+      " joint-rescue placement rows");
 }
 // Region mode normally retains only its established unique fast-path anchors.
 // On failure, reread the package with a bounded per-tier sample of known reads.
@@ -552,7 +727,7 @@ static std::vector<Work> region_rescue_reads(const Options &o,
   while (!input.eof()) {
     tgTig t;
     ReadOwner owner;
-    std::map<int, std::set<std::pair<uint64_t, uint32_t>>> samples;
+    std::map<int, OffsetIdSample> samples;
     std::set<uint32_t> seen;
     auto retain = [&](tgTig &tig, sqRead &read, ReadOwner &storage) {
       if (tig.tigID() != o.region_tig)
@@ -563,16 +738,11 @@ static std::vector<Work> region_rescue_reads(const Options &o,
       int tier = tier_of(read.sqRead_name(), o.tiers);
       if (tier < 0)
         return false;
-      auto &sample = samples[tier];
-      sample.emplace(offset_sample_key(id), id);
-      if (sample.size() > 64) {
-        auto last = std::prev(sample.end());
-        uint32_t removed = last->second;
-        sample.erase(last);
+      auto removed = add_offset_sample(samples[tier], id);
+      if (removed)
         storage.reads.erase(removed);
-        if (removed == id)
-          return false;
-      }
+      if (removed == id)
+        return false;
       return true;
     };
     if (!load_package(input, t, &owner, retain))
@@ -611,6 +781,36 @@ static std::vector<Work> region_rescue_reads(const Options &o,
   }
   throw std::runtime_error("Missing region tig during offset rescue");
 }
+// Only inspect placement coverage if there is a sufficiently long evidence
+// hole in the emitted draft. Failed alignments still count as expected reads.
+static void check_coverage(const std::string &tig, const std::vector<Work> &work,
+                           std::vector<HpcInterval> &unsupported, HpcInterval crop) {
+  for (auto &gap : unsupported) {
+    gap.begin = std::max(gap.begin, crop.begin);
+    gap.end = std::min(gap.end, crop.end);
+  }
+  unsupported.erase(std::remove_if(unsupported.begin(), unsupported.end(),
+                                   [](const HpcInterval &gap) {
+                                     return gap.begin >= gap.end ||
+                                            gap.end - gap.begin < unsupported_run_limit;
+                                   }),
+                    unsupported.end());
+  if (unsupported.empty())
+    return;
+  std::vector<HpcInterval> expected;
+  for (const auto &w : work)
+    if (w.unique && (w.reason.empty() || w.reason == "HPC_ALIGNMENT_FAILED") &&
+        w.hbegin < unsupported.back().end && w.hend > unsupported.front().begin)
+      expected.push_back({w.hbegin, w.hend});
+  auto gap = covered_evidence_gap(unsupported, expected);
+  if (gap.begin < gap.end)
+    throw std::runtime_error(
+        "Unsupported HPC stretch in " + tig + " [" + std::to_string(gap.begin) + "," +
+        std::to_string(gap.end) + "): " + std::to_string(gap.end - gap.begin) +
+        " runs with no length evidence despite at least " + std::to_string(expected_unique_depth) +
+        " expected unique placements per run; check the template offset and layout");
+}
+
 int main(int argc, char **argv) {
   fs::path staging;
   try {
@@ -762,9 +962,9 @@ int main(int argc, char **argv) {
     size_t region_hpc_end = 0;
     std::set<uint32_t> region_reads;
     if (o.region) {
-      // Region mode needs one additional sequential pass: keep only the first
-      // 32 ranked offset anchors, infer against the complete HPC template, then
-      // retain just prefix-overlapping reads in the normal processing pass.
+      // Region mode retains the first 32 ranked anchors and a separate
+      // bounded validation sample. Infer against the complete template before
+      // retaining prefix-overlapping reads in the normal processing pass.
       // Multiplicity was counted across the COMPLETE package above.
       readBuffer scan(o.input.c_str());
       bool found = false;
@@ -772,8 +972,9 @@ int main(int argc, char **argv) {
         tgTig t;
         ReadOwner anchors;
         std::map<uint32_t, tgPosition *> positions;
-        using Rank = std::tuple<int, bool, size_t, uint32_t>;
-        std::set<Rank> ranks;
+        std::set<OffsetSeedRank> ranks;
+        std::set<uint32_t> early_ids;
+        OffsetWindowSample spatial{0, 0, {}};
         std::set<uint32_t> considered;
         size_t eligible = 0;
         std::string template_seq;
@@ -784,6 +985,8 @@ int main(int argc, char **argv) {
           if (!prepared) {
             prepared = true;
             template_seq = template_for(tig, templates);
+            spatial.layout_length = tig.length();
+            spatial.template_length = template_seq.size();
             for (uint32_t i = 0; i < tig.numberOfChildren(); ++i) {
               auto p = tig.getChild(i);
               if (p->_numPlacement == 1 && occurrences[p->ident()] == 1 &&
@@ -802,20 +1005,22 @@ int main(int argc, char **argv) {
           auto p = it->second;
           require(p->min() >= 0 && p->max() > p->min() && size_t(p->max()) <= tig.length(),
                   "Invalid layout interval in region anchor");
-          size_t margin =
-              tig.length() > template_seq.size() ? tig.length() - template_seq.size() : 0;
-          Rank rank{tier, size_t(p->min()) < margin || size_t(p->max()) > template_seq.size(),
-                    size_t(p->min()), id};
+          auto rank =
+              offset_seed_rank(tier, id, p->min(), p->max(), tig.length(), template_seq.size());
+          uint32_t spatial_removed = spatial.add(id, tier, p->min(), p->max());
           ranks.insert(rank);
-          if (ranks.size() > 32) {
+          early_ids.insert(id);
+          if (ranks.size() > offset_seed_limit) {
             auto worst = std::prev(ranks.end());
             uint32_t removed = std::get<3>(*worst);
             ranks.erase(worst);
-            owner.reads.erase(removed);
-            if (removed == id)
-              return false;
+            early_ids.erase(removed);
+            if (!spatial.contains(removed))
+              owner.reads.erase(removed);
           }
-          return true;
+          if (spatial_removed && !early_ids.count(spatial_removed))
+            owner.reads.erase(spatial_removed);
+          return early_ids.count(id) || spatial_removed != id;
         };
         if (!load_package(scan, t, &anchors, retain))
           break;
@@ -829,27 +1034,36 @@ int main(int argc, char **argv) {
           continue;
         }
         require(!template_seq.empty(), "Region tig has no HPC template");
-        std::vector<Work> seeds;
+        std::vector<Work> seeds, spatial_reads;
         for (auto &[id, rd] : anchors.reads) {
           auto p = positions.at(id);
           Work w;
           w.unique = true;
           w.a.id = id;
           w.a.tier = tier_of(rd.name, o.tiers);
-          w.a.sequence = p->isReverse() ? reverse_complement(*rd.sequence) : *rd.sequence;
+          w.a.shared_sequence =
+              p->isReverse() ? std::make_shared<const std::string>(reverse_complement(*rd.sequence))
+                             : rd.sequence;
           require(p->_askip >= 0 && p->_bskip >= 0 &&
-                      size_t(p->_askip) + size_t(p->_bskip) < w.a.sequence.size(),
+                      size_t(p->_askip) + size_t(p->_bskip) < w.a.bases().size(),
                   "Invalid raw clipping in region anchor");
           w.a.clip_left = p->_askip;
           w.a.clip_right = p->_bskip;
           w.hbegin = p->min();
           w.hend = p->max();
-          seeds.push_back(std::move(w));
+          if (early_ids.count(id))
+            seeds.push_back(w);
+          if (spatial.contains(id)) {
+            w.a.name = rd.name;
+            spatial_reads.push_back(std::move(w));
+          }
         }
         std::cerr << "tig " << t.tigID() << ": planning region offset\n";
         try {
           region_offset = infer_offset(seeds, t.length(), template_seq, o.max_error, eligible,
                                        false, OffsetScope::UniquePrepass);
+          region_offset = validate_spatial_offset(region_offset, spatial, spatial_reads,
+                                                  template_seq, o.max_error);
         } catch (const std::runtime_error &) {
           seeds.clear();
           auto rescue = region_rescue_reads(o, occurrences, declared);
@@ -1016,6 +1230,14 @@ int main(int argc, char **argv) {
           throw std::runtime_error("Template is not homopolymer compressed: " + name);
       std::cerr << "tig " << name << ": resolving template offset\n";
       auto inferred = o.region ? region_offset : infer_offset(work, tig.length(), ref, o.max_error);
+      if (!o.region && !inferred.sparse && !inferred.is_layout_rescue() &&
+          ref.size() >= OffsetWindowSample::windows * spatial_radius) {
+        OffsetWindowSample sample{tig.length(), ref.size(), {}};
+        for (const auto &w : work)
+          if (w.unique && w.reason.empty())
+            sample.add(w.a.id, w.a.tier, w.hbegin, w.hend);
+        inferred = validate_spatial_offset(inferred, sample, work, ref, o.max_error);
+      }
       // Offset-only reads must not remain resident through consensus calling.
       for (auto &w : work)
         if (!w.reason.empty() && o.cram.empty())
@@ -1023,15 +1245,8 @@ int main(int argc, char **argv) {
       int64_t offset = inferred.value;
       outputs[".template-offsets.tsv"]
           << name << '\t' << offset << '\t' << inferred.attempted << '\t' << inferred.placed << '\t'
-          << inferred.validated << '\t' << (inferred.layout_rescue ? offset_local_span : 20) << '\t'
-          << (inferred.template_anchors ? "TEMPLATE_ANCHOR"
-              : inferred.local_drift    ? "LOCAL_LAYOUT"
-              : inferred.repeat_period  ? "REPEAT_LAYOUT"
-              : inferred.layout_rescue  ? "LAYOUT_OVERLAP"
-              : inferred.internal       ? "INTERNAL_OVERLAP"
-              : inferred.sparse         ? "SPARSE"
-                                        : "VALIDATED")
-          << '\n';
+          << inferred.validated << '\t' << (inferred.is_layout_rescue() ? offset_local_span : 20)
+          << '\t' << inferred.diagnostic_method() << '\n';
       std::cerr << "tig " << name << ": inferred template offset " << offset << " from "
                 << inferred.placed << " reads\n";
       for (auto &w : work)
@@ -1126,20 +1341,7 @@ int main(int argc, char **argv) {
               w.rle = encode(seq);
               auto target = ref.substr(w.hbegin, w.hend - w.hbegin);
               if (w.boundary_left || w.boundary_right) {
-                auto a = inferred.repeat_period
-                             ? align_repeat_boundary(w.rle.bases, target, w.boundary_left,
-                                                     w.boundary_right, w.predicted_query_begin,
-                                                     inferred.repeat_period, o.max_error)
-                         : inferred.template_anchors
-                             ? align_marker_boundary(w.rle.bases, target, w.boundary_left,
-                                                     w.boundary_right, w.predicted_query_begin,
-                                                     o.max_error)
-                         : inferred.local_drift
-                             ? align_layout_boundary(w.rle.bases, target, w.boundary_left,
-                                                     w.boundary_right, w.predicted_query_begin,
-                                                     offset_local_span, o.max_error)
-                             : align_boundary(w.rle.bases, target, w.boundary_left,
-                                              w.boundary_right, o.max_error);
+                auto a = align_offset_boundary(inferred, w, w.rle.bases, target, o.max_error);
                 size_t b = w.rle.offsets.at(a.query_begin), e = w.rle.offsets.at(a.query_end);
                 // Convert aligned run bounds to raw bases before dropping the RLE
                 // scratch. Existing raw clips are additive and retain SAM orientation.
@@ -1351,6 +1553,13 @@ int main(int argc, char **argv) {
       std::vector<size_t> prefix(ref.size() + 1);
       std::string draft;
       std::vector<HpSite> realign_sites;
+      std::vector<HpcInterval> unsupported;
+      size_t unsupported_begin = 0;
+      auto finish_gap = [&](size_t end) {
+        if (end - unsupported_begin >= unsupported_run_limit)
+          unsupported.push_back({unsupported_begin, end});
+        unsupported_begin = end + 1;
+      };
       // prefix is the exact HPC-run -> draft-base coordinate transform; the
       // sentinel supports reads ending at the final template run boundary.
       for (size_t i = 0; i < ref.size(); ++i) {
@@ -1359,7 +1568,8 @@ int main(int argc, char **argv) {
         if (c.tier < 0) {
           ++no_evidence;
           require(!o.missing_error, "No evidence at " + name + ":" + std::to_string(i));
-        }
+        } else
+          finish_gap(i);
         bool ambiguous_call = c.tier >= int(o.tiers.size());
         ambiguous_run_calls += ambiguous_call;
         prefix[i] = draft.size();
@@ -1377,6 +1587,7 @@ int main(int argc, char **argv) {
                                             : "UNIQUE")
               << '\n';
       }
+      finish_gap(ref.size());
       std::vector<Call>().swap(selected);
       realign_runs.clear();
       std::vector<uint8_t>().swap(selected_flags);
@@ -1397,6 +1608,14 @@ int main(int argc, char **argv) {
             std::string().swap(w.trace);
             w.a.shared_sequence.reset();
           }
+      }
+      if (!unsupported.empty()) {
+        // Project the emitted draft interval back to the runs it overlaps,
+        // excluding prefix and context used only to plan a regional call.
+        const auto begin = std::upper_bound(prefix.begin(), prefix.end(), crop_begin);
+        const auto end = std::lower_bound(prefix.begin(), prefix.end(), crop_end);
+        check_coverage(name, work, unsupported,
+                       {size_t(begin - prefix.begin() - 1), size_t(end - prefix.begin())});
       }
       if (o.polish || extend || !o.cram.empty()) {
         parallel(work.size(), o.threads, [&](size_t i) {

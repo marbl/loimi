@@ -1,7 +1,7 @@
 # Maintaining Loimi
 
 The [README](README.md) describes current behavior and the CLI.
-The [design history](CONSENSUS_V2_DESIGN.md) records the original rationale.
+The [design document](CONSENSUS_V2_DESIGN.md) explains the algorithm and its rationale.
 This guide describes the implementation contracts to preserve when changing Loimi.
 
 ## Module map
@@ -14,6 +14,7 @@ This guide describes the implementation contracts to preserve when changing Loim
 | `src/core.cpp` | RLE, alignment adapters, local HPC filtering and empirical run estimator |
 | `src/models.cpp` | Calibration file validation and likelihood estimator |
 | `src/offsets.hpp`, `src/offsets.cpp` | HPC origin anchors, repeat-aware independent-read clustering and overlap validation |
+| `src/coverage_guard.hpp` | Expected coverage sweep for long unsupported HPC intervals |
 | `src/polish.cpp` | Raw-base candidate normalization, voting, edits and alignment tags |
 | `src/hp_flanks.hpp` | Raw query flank eligibility, including usable template-boundary overhangs |
 | `src/hp_refinement.hpp`, `src/hp_refinement.cpp` | Sparse uncertain-run local realignment and rebuilt tier evidence |
@@ -32,6 +33,10 @@ storage lifetimes and original placement order, not just its final sequence.
 - HPC run indexes, raw draft coordinates, and final sequence coordinates are
   different spaces. Internal ranges are zero-based, half-open; SAM/VCF positions
   are one-based. Run diagnostics describe the original unextended draft.
+- Regional offset validation uses the same separated layout windows as a
+  full-tig run. The truncation guard checks only the HPC runs overlapping the
+  emitted draft crop. Keep failed HPC alignments in the guard's expected
+  coverage so alignment failures cannot hide a long evidence gap.
 - Run calling tries qualifying unique tiers in user order, then qualifying
   pooled evidence within each tier, then sparse fallback. No cross-tier pooling.
   End extension deliberately has no sparse fallback. Polishing has its own
@@ -105,7 +110,7 @@ python3 tests/compare_versions.py \
 | --- | --- |
 | Package scanning | The placement prepass reads one native read record at a time and retains package-wide placement counts. Main processing holds decoded reads for the active tig. Repeated placements share the decoded sequence, with a second copy only when the opposite orientation is needed. A regional run still scans the native package and loads the template FASTA, but retains reads only for the working prefix and its context. |
 | HPC alignment and voting | Batches target `--batch-bases` raw bases (8 million by default) or 4,096 placements, whichever threshold comes first. The last admitted read can take a batch over the base target. Read run arrays and expanded traces are temporary. Later stages retain packed traces only when needed. |
-| Draft construction | The dense vote bins, vote classes, and pending histograms are released before allocating the HPC-to-raw coordinate prefix array. Selected calls stay live while the draft is built. The calls are then released, and the coordinate array is released after the initial raw alignment stage. |
+| Draft construction | The dense vote bins, vote classes, and pending histograms are released before allocating the HPC-to-raw coordinate prefix array. Selected calls stay live while the draft is built. The calls are then released, and the coordinate array is released after the initial raw alignment stage. The truncation guard sweeps read interval endpoints only when it finds a long evidence gap. Its additional storage scales with gaps and eligible reads. |
 | Raw alignment and polishing | Each alignment worker re-encodes its read and expands its trace locally. Worker scratch grows with the reads and intervals aligned concurrently. Polishing borrows sequences and packed traces, stores candidate events that pass the size, boundary, and homopolymer filters, and uses indexed interval endpoints to compute spanning depth. |
 | CRAM output | Final realignment also uses the base and placement batch limits. Expanded traces are released as records are written. Workers realign independently and SAM emission stays serial in package order to preserve primary selection. Temporary SAM and sort files can require substantial disk space. |
 

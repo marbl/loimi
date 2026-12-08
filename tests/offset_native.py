@@ -135,3 +135,46 @@ with tempfile.TemporaryDirectory(prefix='hpc-offset-') as temporary:
         if label in ('full', 'unique_only', 'zero_unique', 'sparse_tiers'):
             methods = (root/(label+'.template-offsets.tsv')).read_text()
             assert 'LAYOUT_OVERLAP' in methods or 'TEMPLATE_ANCHOR' in methods, methods
+
+    # Six early reads agree on one origin. Either three distant windows
+    # contradict it, or a single anomalous window does (the control).
+    backbone = ['A']
+    while len(backbone) < 275000:
+        backbone.append(rng.choice([b for b in 'ACGT' if b != backbone[-1]]))
+    backbone = ''.join(backbone)
+    for case, late_origins, expected_offset in (
+        ('distributed', (30000, 30000, 30000), 30000),
+        ('outlier', (-5000, -5000, 30000), -5000),
+    ):
+        fixture = root / case
+        fixture.mkdir()
+        read_fasta, rows = [], []
+        for index in range(6):
+            begin = index * 200
+            name = f'LA{index}'
+            seq = backbone[begin + 5000:begin + 11000]
+            read_fasta.append(f'>{name}\n{seq}\n')
+            rows.append(f'reads_{name}\t{begin}\t{begin + len(seq)}\t1\n')
+        for window, (start, origin) in enumerate(zip((104000, 175000, 245000), late_origins)):
+            for index in range(4):
+                begin = start + index * 200
+                name = f'UL{window}_{index}'
+                seq = backbone[begin - origin:begin - origin + 6000]
+                read_fasta.append(f'>{name}\n{seq}\n')
+                rows.append(f'reads_{name}\t{begin}\t{begin + len(seq)}\t1\n')
+        (fixture/'reads.fa').write_text(''.join(read_fasta))
+        (fixture/'template.fa').write_text(f'>1\n{backbone}\n')
+        (fixture/'layout').write_text('tig\tspatial\nlen\t275000\n' +
+                                      f'rds\t{len(rows)}\n' + ''.join(rows) + 'end\n')
+        run([tools/'sqStoreCreate', '-o', fixture/'store', '-minlength', '1',
+             '-raw', '-pacbio', 'reads', fixture/'reads.fa'])
+        run([tools/'layoutToPackage', '-layout', fixture/'layout', '-store', fixture/'store',
+             '-partition', '10', '1', '2', '-output', fixture/'part#.cnspack'])
+        package, = [p for p in fixture.glob('*.cnspack') if p.stat().st_size]
+        for label, flags in [('full', []), ('prefix', ['--region', 'tig00000001:0-1000'])]:
+            log = run([exe, '--import', package, '--template-hpc', fixture/'template.fa',
+                       '--tier', 'LA=reads_LA*', '--tier', 'UL=reads_UL*', '--threads', '2',
+                       '--no-extend-ends', '--output', fixture/label, *flags])
+            row = (fixture/(label+'.template-offsets.tsv')).read_text().splitlines()[1].split('\t')
+            assert int(row[1]) == expected_offset, log
+            assert (row[-1] == 'SPATIAL_VALIDATION') == (case == 'distributed'), log

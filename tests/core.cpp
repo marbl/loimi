@@ -2,6 +2,7 @@
 // Small deterministic contracts for coordinate transforms, evidence selection,
 // and packed traces. Throwing checks remain active in Release builds (unlike assert).
 #include "core.hpp"
+#include "coverage_guard.hpp"
 #include <algorithm>
 #include <iostream>
 #include <stdexcept>
@@ -13,6 +14,23 @@ static void check(bool v, const char *msg) {
     throw std::runtime_error(msg);
 }
 int main() {
+  {
+    const size_t limit = unsupported_run_limit;
+    const std::vector<HpcInterval> holes = {{100, 100 + limit}};
+    std::vector<HpcInterval> reads = {{0, 200 + limit}, {0, 200 + limit}};
+    check(covered_evidence_gap(holes, reads).end == 0, "Low expected depth must not fail");
+    reads.push_back({100, 100 + limit / 2});
+    reads.push_back({100 + limit / 2, 100 + limit});
+    auto gap = covered_evidence_gap({{0, 20}, holes.front()}, reads);
+    check(gap.begin == 100 && gap.end == 100 + limit, "Guard missed a covered evidence hole");
+    check(covered_evidence_gap({{101, 100 + limit}}, reads).end == 0,
+          "A clipped hole below the threshold must not fail");
+    ++reads.back().begin;
+    check(covered_evidence_gap(holes, reads).end == 0,
+          "Separate stretches of expected coverage must not be added together");
+    check(covered_evidence_gap(holes, {}).end == 0, "An uncovered hole must not fail");
+  }
+
   {
     // Composition bounds must preserve the whole canonical NW trace, including
     // reads whose endpoints lie inside accepted replacements. QV depends on

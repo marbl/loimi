@@ -131,6 +131,14 @@ The `core` suite checks the truncation guard at its length and depth thresholds,
 including adjacent placement intervals, a shortened gap, and an interruption
 in expected coverage. These tests use synthetic data.
 
+The offset suite also checks split votes across copies of an exact repeat
+with a stray phase, competing phases, and read identity deduplication.
+Native fixtures introduce a 14-kb layout shift in either direction, with
+reads on both strands. They verify correct expansion inside a qualifying
+gap, normal calls outside it, and no retry for subthreshold gaps or short
+regional crops. A covered tail with irreconcilable read sequence must still
+trigger the guard and leave the FASTA unpublished.
+
 Terminal regressions also cover reads ending at the template edge without any
 overhang, default two-molecule extension versus one-molecule rejection and an
 explicit higher support threshold, and tied one-sided boundary endpoints.

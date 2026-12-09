@@ -2,11 +2,18 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace hpc {
 inline constexpr int64_t offset_local_span = 256;
+inline constexpr int64_t offset_search_radius = 65536;
+
+// Estimate a new reference start for a failed unique placement. Exact anchors
+// must be unique in the search window and agree across the placed overlap.
+std::optional<int64_t> recover_hpc_start(const std::string &query, const std::string &reference,
+                                         int64_t predicted_begin);
 // Failure-only rescue anchors in HPC coordinates. Each exact chunk must occur
 // once in the template; different chunks from one read are NOT independent votes.
 std::vector<int64_t> internal_offsets(const std::string &query, const std::string &reference,

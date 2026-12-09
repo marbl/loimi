@@ -26,6 +26,7 @@
 #include <limits>
 #include <tuple>
 #include <memory>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -90,6 +91,7 @@ struct Work {
   size_t hbegin = 0, hend = 0;
   size_t original_clip_left = 0, original_clip_right = 0;
   size_t predicted_query_begin = 0;
+  HpcInterval original_hpc; // Set only when a failed placement was recovered.
   Rle rle;
   std::string trace, reason;
   bool boundary_left = false, boundary_right = false;
@@ -133,7 +135,15 @@ static std::string template_for(tgTig &tig, const std::map<std::string, std::str
   }
   return ref;
 }
-enum class OffsetMethod { WholeRead, Internal, TemplateAnchor, Layout, LocalLayout, Spatial };
+enum class OffsetMethod {
+  WholeRead,
+  Internal,
+  TemplateAnchor,
+  Layout,
+  LocalLayout,
+  Spatial,
+  Imported
+};
 struct Offset {
   int64_t value = 0;
   size_t attempted = 0, placed = 0, validated = 0;
@@ -147,6 +157,8 @@ struct Offset {
 
   const char *diagnostic_method() const {
     switch (method) {
+    case OffsetMethod::Imported:
+      return "LAYOUT_CSV";
     case OffsetMethod::Spatial:
       return "SPATIAL_VALIDATION";
     case OffsetMethod::TemplateAnchor:
@@ -164,6 +176,26 @@ struct Offset {
   }
 };
 
+// Check the full HPC template before any regional crop.
+static std::optional<Offset> imported_offset(const std::map<uint32_t, LayoutOffset> &offsets,
+                                             uint32_t tig, size_t length) {
+  auto row = offsets.find(tig);
+  if (row == offsets.end()) {
+    std::cerr << "tig " << tig << ": inferring template offset (no layout CSV row)\n";
+    return {};
+  }
+  if (row->second.template_length != length) {
+    std::cerr << "tig " << tig << ": inferring template offset (layout CSV length "
+              << row->second.template_length << " differs from HPC template length " << length
+              << ")\n";
+    return {};
+  }
+  Offset result;
+  result.value = row->second.offset;
+  result.method = OffsetMethod::Imported;
+  return result;
+}
+
 // Keep terminal clipping near the predicted locus when the evidence used
 // to establish the origin could otherwise tie at another repeat copy.
 static BoundaryAlignment align_offset_boundary(const Offset &offset, const Work &w,
@@ -175,10 +207,59 @@ static BoundaryAlignment align_offset_boundary(const Offset &offset, const Work 
   if (offset.method == OffsetMethod::TemplateAnchor)
     return align_marker_boundary(query, target, w.boundary_left, w.boundary_right,
                                  w.predicted_query_begin, max_error);
-  if (offset.method == OffsetMethod::LocalLayout)
+  // With a supplied origin, keep an enclosing read near its layout position.
+  // Unconstrained infix alignment can tie across copies of a terminal repeat.
+  if (offset.method == OffsetMethod::LocalLayout ||
+      (offset.method == OffsetMethod::Imported && w.boundary_left && w.boundary_right))
     return align_layout_boundary(query, target, w.boundary_left, w.boundary_right,
                                  w.predicted_query_begin, offset_local_span, max_error);
   return align_boundary(query, target, w.boundary_left, w.boundary_right, max_error);
+}
+
+static void align_hpc_read(Work &w, const Offset &offset, const std::string &ref,
+                           const std::string &seq, double max_error) {
+  auto target = ref.substr(w.hbegin, w.hend - w.hbegin);
+  if (!w.boundary_left && !w.boundary_right) {
+    w.trace = align(w.rle.bases, target, max_error);
+    return;
+  }
+  auto a = align_offset_boundary(offset, w, w.rle.bases, target, max_error);
+  const size_t b = w.rle.offsets.at(a.query_begin), e = w.rle.offsets.at(a.query_end);
+  require(e > b, "Empty boundary overlap");
+  // Existing raw clips are additive and retain SAM orientation.
+  w.rle = encode(seq.substr(b, e - b));
+  w.a.clip_left += b;
+  w.a.clip_right += seq.size() - e;
+  w.trace = std::move(a.ops);
+}
+
+static bool reanchor_hpc_read(Work &w, const std::string &ref, const std::string &seq,
+                              double max_error) {
+  if (!w.unique)
+    return false;
+  const int64_t old_begin = w.boundary_left ? -int64_t(w.predicted_query_begin) : int64_t(w.hbegin);
+  auto begin = recover_hpc_start(w.rle.bases, ref, old_begin);
+  if (!begin)
+    return false;
+  int64_t end = *begin + int64_t(w.rle.bases.size());
+  if (end <= 0 || *begin >= int64_t(ref.size()))
+    return false;
+  auto original =
+      std::tie(w.hbegin, w.hend, w.boundary_left, w.boundary_right, w.predicted_query_begin);
+  const auto saved =
+      std::make_tuple(w.hbegin, w.hend, w.boundary_left, w.boundary_right, w.predicted_query_begin);
+  original = std::make_tuple(std::max<int64_t>(0, *begin), std::min<int64_t>(ref.size(), end),
+                             *begin<0, end> int64_t(ref.size()), std::max<int64_t>(0, -*begin));
+  Offset local;
+  local.method = OffsetMethod::LocalLayout;
+  try {
+    align_hpc_read(w, local, ref, seq, max_error);
+    w.original_hpc = {std::get<0>(saved), std::get<1>(saved)};
+    return true;
+  } catch (const std::runtime_error &) {
+    original = saved;
+    return false;
+  }
 }
 
 static std::string offset_query(const Work &w) {
@@ -781,34 +862,56 @@ static std::vector<Work> region_rescue_reads(const Options &o,
   }
   throw std::runtime_error("Missing region tig during offset rescue");
 }
-// Only inspect placement coverage if there is a sufficiently long evidence
-// hole in the emitted draft. Failed alignments still count as expected reads.
-static void check_coverage(const std::string &tig, const std::vector<Work> &work,
-                           std::vector<HpcInterval> &unsupported, HpcInterval crop) {
-  for (auto &gap : unsupported) {
-    gap.begin = std::max(gap.begin, crop.begin);
-    gap.end = std::min(gap.end, crop.end);
+// Scan the calls after repeat refinement. For a regional run, accumulate
+// draft lengths to check only runs overlapping the requested raw interval.
+static std::vector<HpcInterval> guarded_gaps(const std::vector<Call> &selected,
+                                             const std::vector<Work> &work, const Options &o) {
+  std::vector<HpcInterval> unsupported;
+  size_t gap_begin = 0, raw = 0;
+  auto finish = [&](size_t end) {
+    if (end - gap_begin >= unsupported_run_limit)
+      unsupported.push_back({gap_begin, end});
+    gap_begin = end + 1;
+  };
+  size_t end = 0;
+  for (; end < selected.size(); ++end) {
+    const auto &call = selected[end];
+    if (o.region) {
+      if (raw >= o.region_end)
+        break;
+      raw += call.length;
+      if (raw <= o.region_begin) {
+        gap_begin = end + 1;
+        continue;
+      }
+    }
+    if (call.tier >= 0)
+      finish(end);
   }
-  unsupported.erase(std::remove_if(unsupported.begin(), unsupported.end(),
-                                   [](const HpcInterval &gap) {
-                                     return gap.begin >= gap.end ||
-                                            gap.end - gap.begin < unsupported_run_limit;
-                                   }),
-                    unsupported.end());
+  finish(end);
   if (unsupported.empty())
-    return;
+    return {};
   std::vector<HpcInterval> expected;
-  for (const auto &w : work)
+  for (const auto &w : work) {
+    const auto placed = w.original_hpc.end ? w.original_hpc : HpcInterval{w.hbegin, w.hend};
     if (w.unique && (w.reason.empty() || w.reason == "HPC_ALIGNMENT_FAILED") &&
-        w.hbegin < unsupported.back().end && w.hend > unsupported.front().begin)
-      expected.push_back({w.hbegin, w.hend});
-  auto gap = covered_evidence_gap(unsupported, expected);
-  if (gap.begin < gap.end)
-    throw std::runtime_error(
-        "Unsupported HPC stretch in " + tig + " [" + std::to_string(gap.begin) + "," +
-        std::to_string(gap.end) + "): " + std::to_string(gap.end - gap.begin) +
-        " runs with no length evidence despite at least " + std::to_string(expected_unique_depth) +
-        " expected unique placements per run; check the template offset and layout");
+        placed.begin < unsupported.back().end && placed.end > unsupported.front().begin)
+      expected.push_back(placed);
+  }
+  return covered_evidence_gaps(unsupported, expected);
+}
+
+static void report_coverage_failure(const std::string &tig, HpcInterval gap) {
+  throw std::runtime_error(
+      "Unsupported HPC stretch in " + tig + " [" + std::to_string(gap.begin) + "," +
+      std::to_string(gap.end) + "): " + std::to_string(gap.end - gap.begin) +
+      " runs with no length evidence despite at least " + std::to_string(expected_unique_depth) +
+      " expected unique placements per run; check the template offset and layout");
+}
+
+static auto first_overlapping_gap(const std::vector<HpcInterval> &gaps, size_t begin) {
+  return std::lower_bound(gaps.begin(), gaps.end(), begin,
+                          [](HpcInterval gap, size_t pos) { return gap.end <= pos; });
 }
 
 int main(int argc, char **argv) {
@@ -816,6 +919,7 @@ int main(int argc, char **argv) {
   try {
     Options o = parse_options(argc, argv);
     auto templates = fasta(o.templates);
+    const auto layout_offsets = read_layout_offsets(o.layout_offsets);
     std::map<int, RunModel> models;
     for (size_t i = 0; i < o.tiers.size(); ++i) {
       auto path = o.model_paths.find(o.tiers[i].label);
@@ -979,12 +1083,20 @@ int main(int argc, char **argv) {
         size_t eligible = 0;
         std::string template_seq;
         bool prepared = false;
+        bool imported = false;
         auto retain = [&](tgTig &tig, sqRead &read, ReadOwner &owner) {
           if (tig.tigID() != o.region_tig)
             return false;
           if (!prepared) {
             prepared = true;
+            if (tig.numberOfChildren() == 1)
+              return false;
             template_seq = template_for(tig, templates);
+            if (auto supplied = imported_offset(layout_offsets, tig.tigID(), template_seq.size())) {
+              region_offset = *supplied;
+              imported = true;
+              return false;
+            }
             spatial.layout_length = tig.length();
             spatial.template_length = template_seq.size();
             for (uint32_t i = 0; i < tig.numberOfChildren(); ++i) {
@@ -994,6 +1106,8 @@ int main(int argc, char **argv) {
                 positions.emplace(p->ident(), p);
             }
           }
+          if (imported)
+            return false;
           uint32_t id = read.sqRead_readID();
           auto it = positions.find(id);
           if (it == positions.end() || !considered.insert(id).second)
@@ -1034,41 +1148,44 @@ int main(int argc, char **argv) {
           continue;
         }
         require(!template_seq.empty(), "Region tig has no HPC template");
-        std::vector<Work> seeds, spatial_reads;
-        for (auto &[id, rd] : anchors.reads) {
-          auto p = positions.at(id);
-          Work w;
-          w.unique = true;
-          w.a.id = id;
-          w.a.tier = tier_of(rd.name, o.tiers);
-          w.a.shared_sequence =
-              p->isReverse() ? std::make_shared<const std::string>(reverse_complement(*rd.sequence))
-                             : rd.sequence;
-          require(p->_askip >= 0 && p->_bskip >= 0 &&
-                      size_t(p->_askip) + size_t(p->_bskip) < w.a.bases().size(),
-                  "Invalid raw clipping in region anchor");
-          w.a.clip_left = p->_askip;
-          w.a.clip_right = p->_bskip;
-          w.hbegin = p->min();
-          w.hend = p->max();
-          if (early_ids.count(id))
-            seeds.push_back(w);
-          if (spatial.contains(id)) {
-            w.a.name = rd.name;
-            spatial_reads.push_back(std::move(w));
+        if (!imported) {
+          std::vector<Work> seeds, spatial_reads;
+          for (auto &[id, rd] : anchors.reads) {
+            auto p = positions.at(id);
+            Work w;
+            w.unique = true;
+            w.a.id = id;
+            w.a.tier = tier_of(rd.name, o.tiers);
+            w.a.shared_sequence =
+                p->isReverse()
+                    ? std::make_shared<const std::string>(reverse_complement(*rd.sequence))
+                    : rd.sequence;
+            require(p->_askip >= 0 && p->_bskip >= 0 &&
+                        size_t(p->_askip) + size_t(p->_bskip) < w.a.bases().size(),
+                    "Invalid raw clipping in region anchor");
+            w.a.clip_left = p->_askip;
+            w.a.clip_right = p->_bskip;
+            w.hbegin = p->min();
+            w.hend = p->max();
+            if (early_ids.count(id))
+              seeds.push_back(w);
+            if (spatial.contains(id)) {
+              w.a.name = rd.name;
+              spatial_reads.push_back(std::move(w));
+            }
           }
-        }
-        std::cerr << "tig " << t.tigID() << ": planning region offset\n";
-        try {
-          region_offset = infer_offset(seeds, t.length(), template_seq, o.max_error, eligible,
-                                       false, OffsetScope::UniquePrepass);
-          region_offset = validate_spatial_offset(region_offset, spatial, spatial_reads,
-                                                  template_seq, o.max_error);
-        } catch (const std::runtime_error &) {
-          seeds.clear();
-          auto rescue = region_rescue_reads(o, occurrences, declared);
-          region_offset =
-              infer_offset(rescue, t.length(), template_seq, o.max_error, eligible, true);
+          std::cerr << "tig " << t.tigID() << ": planning region offset\n";
+          try {
+            region_offset = infer_offset(seeds, t.length(), template_seq, o.max_error, eligible,
+                                         false, OffsetScope::UniquePrepass);
+            region_offset = validate_spatial_offset(region_offset, spatial, spatial_reads,
+                                                    template_seq, o.max_error);
+          } catch (const std::runtime_error &) {
+            seeds.clear();
+            auto rescue = region_rescue_reads(o, occurrences, declared);
+            region_offset =
+                infer_offset(rescue, t.length(), template_seq, o.max_error, eligible, true);
+          }
         }
         // At least one raw base per run guarantees this prefix reaches END.
         // Keep full overlapping placements as context so artificial boundaries
@@ -1228,9 +1345,15 @@ int main(int argc, char **argv) {
         if (std::string_view("ACGTN").find(ref[i]) == std::string_view::npos ||
             (i && ref[i] == ref[i - 1]))
           throw std::runtime_error("Template is not homopolymer compressed: " + name);
-      std::cerr << "tig " << name << ": resolving template offset\n";
-      auto inferred = o.region ? region_offset : infer_offset(work, tig.length(), ref, o.max_error);
-      if (!o.region && !inferred.sparse && !inferred.is_layout_rescue() &&
+      Offset inferred = region_offset;
+      if (!o.region) {
+        if (auto imported = imported_offset(layout_offsets, tig.tigID(), ref.size()))
+          inferred = *imported;
+        else
+          inferred = infer_offset(work, tig.length(), ref, o.max_error);
+      }
+      if (!o.region && inferred.method != OffsetMethod::Imported && !inferred.sparse &&
+          !inferred.is_layout_rescue() &&
           ref.size() >= OffsetWindowSample::windows * spatial_radius) {
         OffsetWindowSample sample{tig.length(), ref.size(), {}};
         for (const auto &w : work)
@@ -1243,12 +1366,18 @@ int main(int argc, char **argv) {
         if (!w.reason.empty() && o.cram.empty())
           w.a.shared_sequence.reset();
       int64_t offset = inferred.value;
-      outputs[".template-offsets.tsv"]
-          << name << '\t' << offset << '\t' << inferred.attempted << '\t' << inferred.placed << '\t'
-          << inferred.validated << '\t' << (inferred.is_layout_rescue() ? offset_local_span : 20)
-          << '\t' << inferred.diagnostic_method() << '\n';
-      std::cerr << "tig " << name << ": inferred template offset " << offset << " from "
-                << inferred.placed << " reads\n";
+      outputs[".template-offsets.tsv"] << name << '\t' << offset << '\t' << inferred.attempted
+                                       << '\t' << inferred.placed << '\t' << inferred.validated
+                                       << '\t'
+                                       << (inferred.method == OffsetMethod::Imported ? 0
+                                           : inferred.is_layout_rescue() ? offset_local_span
+                                                                         : 20)
+                                       << '\t' << inferred.diagnostic_method() << '\n';
+      if (inferred.method == OffsetMethod::Imported)
+        std::cerr << "tig " << name << ": using template offset " << offset << " from layout CSV\n";
+      else
+        std::cerr << "tig " << name << ": inferred template offset " << offset << " from "
+                  << inferred.placed << " reads\n";
       for (auto &w : work)
         if (w.reason.empty()) {
           // Recover overlap in template space; coordinate clipping here does not
@@ -1312,6 +1441,101 @@ int main(int argc, char **argv) {
           evidence_mask[pos] = 1;
         }
       }
+      auto select_run = [&](size_t run, Call candidate, const Histogram *histogram, bool mixed) {
+        const bool qualified = candidate.depth >= o.min_support;
+        const auto original = candidate.length;
+        const auto model = models.find(candidate.tier % int(nt));
+        const auto &calibration = model != models.end() ? model->second : unmodeled;
+        if (model != models.end())
+          candidate.length = histogram
+                                 ? calibration.estimate(ref[run], *histogram, original)
+                                 : calibration.estimate_single(ref[run], original, candidate.depth);
+        selected[run] = candidate;
+        if (o.hp_realign) {
+          realign_runs.erase(run);
+          if (qualified &&
+              (candidate.length != original ||
+               (histogram ? calibration.uncertain(ref[run], *histogram)
+                          : calibration.uncertain(ref[run], {{original, candidate.depth}}))))
+            realign_runs.insert(run);
+        }
+        selected_flags[run] =
+            (qualified ? 1 : 0) | (candidate.length != original ? 2 : 0) | (mixed ? 4 : 0);
+      };
+      auto walk_hpc_votes = [&](const Work &w, auto in_scope, auto vote) {
+        ++used;
+        if (ref.compare(w.hbegin, w.hend - w.hbegin, w.rle.bases) == 0)
+          ++exact;
+        auto local_votes = o.filter_hpc
+                               ? local_hpc_votes(w.trace, o.local_hpc_radius, o.local_hpc_error)
+                               : std::vector<uint8_t>{};
+        size_t q = 0, r = w.hbegin, operation = 0;
+        bool filtered_read = false;
+        // Usable overhang clipped by the template supplies flank distance;
+        // original package trimming must never count as usable context.
+        size_t left_context = w.hbegin == 0 ? w.a.clip_left - w.original_clip_left : 0;
+        size_t right_context = w.hend == ref.size() && ref.size() == complete_template_size
+                                   ? w.a.clip_right - w.original_clip_right
+                                   : 0;
+        for (char op : w.trace) {
+          // Original raw clipping may cut a run. Do not vote with a truncated length.
+          bool partial = (q == 0 && w.a.clip_left > 0 &&
+                          w.a.bases()[w.a.clip_left - 1] == w.a.bases()[w.a.clip_left]) ||
+                         (q + 1 == w.rle.bases.size() && w.a.clip_right > 0 &&
+                          w.a.bases()[w.a.bases().size() - w.a.clip_right - 1] ==
+                              w.a.bases()[w.a.bases().size() - w.a.clip_right]);
+          bool unflanked = false;
+          if (o.hp_flank_bases && op == '=')
+            unflanked |= !has_span_flanks(
+                w.rle.offsets.at(q), w.rle.offsets.at(q + 1), w.rle.offsets.back(),
+                o.hp_flank_bases, operation > 0 && w.trace[operation - 1] == '=',
+                operation + 1 < w.trace.size() && w.trace[operation + 1] == '=', r == 0,
+                r + 1 == ref.size() && ref.size() == complete_template_size, left_context,
+                right_context, r < o.hp_flank_bases,
+                ref.size() == complete_template_size && ref.size() - r - 1 < o.hp_flank_bases);
+          // Stream only requested sites, retaining no per-read trace table.
+          // A row reports evidence eligibility, not whether this tier won.
+          if (in_scope(r) && o.evidence_read_votes && op != 'I' && r < evidence_mask.size() &&
+              evidence_mask[r]) {
+            const bool eligible = local_votes.empty() || local_votes[operation];
+            const char *status = op != '='                         ? "NONMATCH"
+                                 : ref[r] == 'N'                   ? "N_TEMPLATE"
+                                 : partial                         ? "PARTIAL_RUN"
+                                 : unflanked                       ? "UNFLANKED_RUN"
+                                 : !eligible                       ? "LOCAL_FILTER"
+                                 : evidence_excluded.count(w.a.id) ? "DIAGNOSTIC_EXCLUDED"
+                                                                   : "ELIGIBLE";
+            size_t qb = w.a.clip_left + w.rle.offsets.at(q);
+            size_t qe = op == 'D' ? qb : w.a.clip_left + w.rle.offsets.at(q + 1);
+            outputs[".run-read-votes.tsv"]
+                << name << '\t' << r << '\t' << w.a.id << '\t' << w.a.name << '\t'
+                << o.tiers[w.a.tier].label << '\t' << w.placements << '\t' << w.a.reverse << '\t'
+                << w.hbegin << '\t' << w.hend << '\t' << op << '\t'
+                << (op == 'D' ? 0 : w.rle.lengths[q]) << '\t' << status << '\t' << qb << '\t' << qe
+                << '\n';
+          }
+          if (in_scope(r) && op == '=' && ref[r] != 'N' && !partial) {
+            bool eligible = !unflanked && (local_votes.empty() || local_votes[operation]);
+            if (!eligible) {
+              ++filtered_hpc_votes;
+              filtered_read = true;
+            }
+            auto len = w.rle.lengths[q];
+            if (eligible) {
+              int vote_tier = w.a.tier + (w.unique ? 0 : int(o.tiers.size()));
+              if (!evidence_mask.empty() && evidence_mask[r] && !evidence_excluded.count(w.a.id))
+                ++evidence[{r, vote_tier}][len];
+              vote(r, len);
+            }
+          }
+          if (op != 'D')
+            ++q;
+          if (op != 'I')
+            ++r;
+          ++operation;
+        }
+        locally_filtered_reads += filtered_read;
+      };
       memory_stage("starting batched HPC alignment");
       for (size_t phase = 0; phase < groups.size(); ++phase) {
         bool pooled_phase = phase >= nt;
@@ -1339,19 +1563,7 @@ int main(int argc, char **argv) {
               auto seq = w.a.bases().substr(w.a.clip_left,
                                             w.a.bases().size() - w.a.clip_left - w.a.clip_right);
               w.rle = encode(seq);
-              auto target = ref.substr(w.hbegin, w.hend - w.hbegin);
-              if (w.boundary_left || w.boundary_right) {
-                auto a = align_offset_boundary(inferred, w, w.rle.bases, target, o.max_error);
-                size_t b = w.rle.offsets.at(a.query_begin), e = w.rle.offsets.at(a.query_end);
-                // Convert aligned run bounds to raw bases before dropping the RLE
-                // scratch. Existing raw clips are additive and retain SAM orientation.
-                require(e > b, "Empty boundary overlap");
-                w.a.clip_left += b;
-                w.a.clip_right += seq.size() - e;
-                w.rle = encode(seq.substr(b, e - b));
-                w.trace = std::move(a.ops);
-              } else
-                w.trace = align(w.rle.bases, target, o.max_error);
+              align_hpc_read(w, inferred, ref, seq, o.max_error);
             } catch (const std::bad_alloc &) {
               throw;
             } catch (const std::exception &e) {
@@ -1361,80 +1573,9 @@ int main(int argc, char **argv) {
           for (size_t i = batch; i < end; ++i) {
             auto &w = work[order[i]];
             if (w.reason.empty() && (w.unique || (o.ambiguous_fallback && w.placements > 1))) {
-              ++used;
-              if (ref.compare(w.hbegin, w.hend - w.hbegin, w.rle.bases) == 0)
-                ++exact;
-              auto local_votes =
-                  o.filter_hpc ? local_hpc_votes(w.trace, o.local_hpc_radius, o.local_hpc_error)
-                               : std::vector<uint8_t>{};
-              size_t q = 0, r = w.hbegin, operation = 0;
-              bool filtered_read = false;
-              // Usable overhang clipped by the template supplies flank distance;
-              // original package trimming must never count as usable context.
-              size_t left_context = w.hbegin == 0 ? w.a.clip_left - w.original_clip_left : 0;
-              size_t right_context = w.hend == ref.size() && ref.size() == complete_template_size
-                                         ? w.a.clip_right - w.original_clip_right
-                                         : 0;
-              for (char op : w.trace) {
-                // Original raw clipping may cut a run. Do not vote with a truncated length.
-                bool partial = (q == 0 && w.a.clip_left > 0 &&
-                                w.a.bases()[w.a.clip_left - 1] == w.a.bases()[w.a.clip_left]) ||
-                               (q + 1 == w.rle.bases.size() && w.a.clip_right > 0 &&
-                                w.a.bases()[w.a.bases().size() - w.a.clip_right - 1] ==
-                                    w.a.bases()[w.a.bases().size() - w.a.clip_right]);
-                bool unflanked = false;
-                if (o.hp_flank_bases && op == '=')
-                  unflanked |= !has_span_flanks(
-                      w.rle.offsets.at(q), w.rle.offsets.at(q + 1), w.rle.offsets.back(),
-                      o.hp_flank_bases, operation > 0 && w.trace[operation - 1] == '=',
-                      operation + 1 < w.trace.size() && w.trace[operation + 1] == '=', r == 0,
-                      r + 1 == ref.size() && ref.size() == complete_template_size, left_context,
-                      right_context, r < o.hp_flank_bases,
-                      ref.size() == complete_template_size &&
-                          ref.size() - r - 1 < o.hp_flank_bases);
-                // Stream only requested sites, retaining no per-read trace table.
-                // A row reports evidence eligibility, not whether this tier won.
-                if (o.evidence_read_votes && op != 'I' && r < evidence_mask.size() &&
-                    evidence_mask[r]) {
-                  const bool eligible = local_votes.empty() || local_votes[operation];
-                  const char *status = op != '='                         ? "NONMATCH"
-                                       : ref[r] == 'N'                   ? "N_TEMPLATE"
-                                       : partial                         ? "PARTIAL_RUN"
-                                       : unflanked                       ? "UNFLANKED_RUN"
-                                       : !eligible                       ? "LOCAL_FILTER"
-                                       : evidence_excluded.count(w.a.id) ? "DIAGNOSTIC_EXCLUDED"
-                                                                         : "ELIGIBLE";
-                  size_t qb = w.a.clip_left + w.rle.offsets.at(q);
-                  size_t qe = op == 'D' ? qb : w.a.clip_left + w.rle.offsets.at(q + 1);
-                  outputs[".run-read-votes.tsv"]
-                      << name << '\t' << r << '\t' << w.a.id << '\t' << w.a.name << '\t'
-                      << o.tiers[w.a.tier].label << '\t' << w.placements << '\t' << w.a.reverse
-                      << '\t' << w.hbegin << '\t' << w.hend << '\t' << op << '\t'
-                      << (op == 'D' ? 0 : w.rle.lengths[q]) << '\t' << status << '\t' << qb << '\t'
-                      << qe << '\n';
-                }
-                if (op == '=' && ref[r] != 'N' && !partial) {
-                  bool eligible = !unflanked && (local_votes.empty() || local_votes[operation]);
-                  if (!eligible) {
-                    ++filtered_hpc_votes;
-                    filtered_read = true;
-                  }
-                  auto len = w.rle.lengths[q];
-                  if (eligible) {
-                    int vote_tier = w.a.tier + (w.unique ? 0 : int(o.tiers.size()));
-                    if (!evidence_mask.empty() && evidence_mask[r] &&
-                        !evidence_excluded.count(w.a.id))
-                      ++evidence[{r, vote_tier}][len];
-                    add_vote(r, len, 1, w.unique ? 1 : 2);
-                  }
-                }
-                if (op != 'D')
-                  ++q;
-                if (op != 'I')
-                  ++r;
-                ++operation;
-              }
-              locally_filtered_reads += filtered_read;
+              walk_hpc_votes(
+                  w, [](size_t) { return true; },
+                  [&](size_t run, uint32_t length) { add_vote(run, length, 1, w.unique ? 1 : 2); });
             }
             w.rle = {};
             // clear() alone retains string capacity; swap releases no-longer-needed
@@ -1444,7 +1585,8 @@ int main(int argc, char **argv) {
             else {
               std::string().swap(w.trace);
               std::string().swap(w.a.sequence);
-              w.a.shared_sequence.reset();
+              if (!w.unique || w.reason != "HPC_ALIGNMENT_FAILED" || o.missing_error)
+                w.a.shared_sequence.reset();
             }
           }
           batch = end;
@@ -1474,24 +1616,8 @@ int main(int argc, char **argv) {
             // Sparse calls are tentative: a later qualifying tier overrides
             // them, but another sparse tier cannot displace the first one.
             candidate.tier = int(tier + ((vote_classes[run] & 2) ? nt : 0));
-            uint32_t uncalibrated = candidate.length;
-            auto model = models.find(int(tier));
-            if (model != models.end())
-              candidate.length =
-                  it == overflow.end()
-                      ? model->second.estimate_single(ref[run], bin.length, bin.count)
-                      : model->second.estimate(ref[run], it->second, candidate.length);
-            selected[run] = candidate;
-            if (o.hp_realign) {
-              Histogram h = it == overflow.end() ? Histogram{{bin.length, bin.count}} : it->second;
-              const auto &calibration = model == models.end() ? unmodeled : model->second;
-              realign_runs.erase(run);
-              if (qualified &&
-                  (candidate.length != uncalibrated || calibration.uncertain(ref[run], h)))
-                realign_runs.insert(run);
-            }
-            selected_flags[run] = (qualified ? 1 : 0) | (candidate.length != uncalibrated ? 2 : 0) |
-                                  (vote_classes[run] == 3 ? 4 : 0);
+            select_run(run, candidate, it == overflow.end() ? nullptr : &it->second,
+                       vote_classes[run] == 3);
           }
           bin = {};
           vote_classes[run] = 0;
@@ -1504,16 +1630,6 @@ int main(int argc, char **argv) {
       std::vector<std::vector<SparseVote>>().swap(pending);
       std::vector<std::vector<size_t>>().swap(groups);
       memory_stage("HPC evidence complete");
-      for (const auto &[key, histogram] : evidence) {
-        auto [run, tier] = key;
-        for (auto [length, count] : histogram)
-          outputs[".run-evidence.tsv"] << name << '\t' << run << '\t' << ref[run] << '\t'
-                                       << o.tiers[tier % o.tiers.size()].label << '\t'
-                                       << (tier < int(o.tiers.size()) ? "UNIQUE" : "AMBIGUOUS")
-                                       << '\t' << length << '\t' << count << '\n';
-      }
-      evidence.clear();
-      std::vector<uint8_t>().swap(evidence_mask);
       if (o.repeat_refine) {
         RepeatConfig config;
         config.max_window_bases = o.repeat_max_window;
@@ -1542,7 +1658,8 @@ int main(int argc, char **argv) {
           auto it = std::lower_bound(changed.begin(), changed.end(), w.hbegin,
                                      [](const RepeatInterval &r, size_t b) { return r.end <= b; });
           w.force_raw_alignment = it != changed.end() && it->begin < w.hend;
-          if (!o.polish && !extend && o.cram.empty()) {
+          if (!o.polish && !extend && o.cram.empty() &&
+              (!w.unique || w.reason != "HPC_ALIGNMENT_FAILED" || o.missing_error)) {
             std::string().swap(w.trace);
             std::string().swap(w.a.sequence);
             w.a.shared_sequence.reset();
@@ -1550,16 +1667,96 @@ int main(int argc, char **argv) {
         }
         memory_stage("repeat refinement complete");
       }
+      HpcInterval unresolved_gap;
+      if (!o.missing_error) {
+        const auto gaps = guarded_gaps(selected, work, o);
+        if (!gaps.empty()) {
+          std::cerr << "tig " << name << ": truncation guard triggered local recovery for "
+                    << gaps.size() << " unsupported HPC intervals\n";
+          std::vector<std::vector<size_t>> retries(nt);
+          for (size_t i = 0; i < work.size(); ++i) {
+            const auto &w = work[i];
+            if (!w.unique || w.reason != "HPC_ALIGNMENT_FAILED")
+              continue;
+            const size_t margin = offset_search_radius;
+            auto gap = first_overlapping_gap(gaps, w.hbegin > margin ? w.hbegin - margin : 0);
+            if (gap != gaps.end() && gap->begin < w.hend + margin)
+              retries[w.a.tier].push_back(i);
+          }
+          size_t recovered = 0;
+          for (size_t tier = 0; tier < nt; ++tier) {
+            std::map<size_t, Histogram> votes;
+            for (const auto i : retries[tier]) {
+              auto &w = work[i];
+              auto seq = w.a.bases().substr(w.a.clip_left,
+                                            w.a.bases().size() - w.a.clip_left - w.a.clip_right);
+              // Work on a copy until the recovered placement overlaps a guard
+              // interval and contributes usable length evidence there.
+              auto candidate = w;
+              try {
+                candidate.rle = encode(seq);
+              } catch (const std::runtime_error &) {
+                continue;
+              }
+              if (!reanchor_hpc_read(candidate, ref, seq, o.max_error))
+                continue;
+              auto gap = first_overlapping_gap(gaps, candidate.hbegin);
+              if (gap == gaps.end() || gap->begin >= candidate.hend)
+                continue;
+              bool contributed = false;
+              walk_hpc_votes(
+                  candidate,
+                  [&](size_t run) {
+                    while (gap != gaps.end() && gap->end <= run)
+                      ++gap;
+                    return gap != gaps.end() && gap->begin <= run;
+                  },
+                  [&](size_t run, uint32_t length) {
+                    contributed = true;
+                    if (!(selected_flags[run] & 1))
+                      ++votes[run][length];
+                  });
+              if (!contributed)
+                continue;
+              candidate.reason.clear();
+              candidate.rle = {};
+              candidate.trace = cigar(candidate.trace);
+              w = std::move(candidate);
+              ++recovered;
+            }
+            for (auto &[run, histogram] : votes) {
+              auto candidate = call({histogram}, 1);
+              if (candidate.depth < o.min_support && selected[run].tier >= 0)
+                continue;
+              candidate.tier = int(tier);
+              select_run(run, candidate, &histogram, false);
+            }
+          }
+          std::cerr << "tig " << name << ": recovered HPC placements for " << recovered
+                    << " uniquely placed reads\n";
+          const auto remaining = guarded_gaps(selected, work, o);
+          if (!remaining.empty())
+            unresolved_gap = remaining.front();
+        }
+        for (auto &w : work)
+          if (w.reason == "HPC_ALIGNMENT_FAILED" || (!o.polish && !extend && o.cram.empty())) {
+            std::string().swap(w.trace);
+            w.a.shared_sequence.reset();
+          }
+      }
+      for (const auto &[key, histogram] : evidence) {
+        auto [run, tier] = key;
+        for (auto [length, count] : histogram)
+          outputs[".run-evidence.tsv"] << name << '\t' << run << '\t' << ref[run] << '\t'
+                                       << o.tiers[tier % o.tiers.size()].label << '\t'
+                                       << (tier < int(o.tiers.size()) ? "UNIQUE" : "AMBIGUOUS")
+                                       << '\t' << length << '\t' << count << '\n';
+      }
+      evidence.clear();
+      std::vector<uint8_t>().swap(evidence_mask);
       std::vector<size_t> prefix(ref.size() + 1);
       std::string draft;
       std::vector<HpSite> realign_sites;
-      std::vector<HpcInterval> unsupported;
-      size_t unsupported_begin = 0;
-      auto finish_gap = [&](size_t end) {
-        if (end - unsupported_begin >= unsupported_run_limit)
-          unsupported.push_back({unsupported_begin, end});
-        unsupported_begin = end + 1;
-      };
       // prefix is the exact HPC-run -> draft-base coordinate transform; the
       // sentinel supports reads ending at the final template run boundary.
       for (size_t i = 0; i < ref.size(); ++i) {
@@ -1568,8 +1765,7 @@ int main(int argc, char **argv) {
         if (c.tier < 0) {
           ++no_evidence;
           require(!o.missing_error, "No evidence at " + name + ":" + std::to_string(i));
-        } else
-          finish_gap(i);
+        }
         bool ambiguous_call = c.tier >= int(o.tiers.size());
         ambiguous_run_calls += ambiguous_call;
         prefix[i] = draft.size();
@@ -1587,11 +1783,13 @@ int main(int argc, char **argv) {
                                             : "UNIQUE")
               << '\n';
       }
-      finish_gap(ref.size());
       std::vector<Call>().swap(selected);
       realign_runs.clear();
       std::vector<uint8_t>().swap(selected_flags);
       memory_stage("draft called");
+      // Preserve draft diagnostics in the staging directory on failure.
+      if (unresolved_gap.end)
+        report_coverage_failure(name, unresolved_gap);
       size_t crop_begin = 0, crop_end = draft.size();
       if (o.region) {
         require(o.region_begin < draft.size(), "Region starts beyond draft length");
@@ -1608,14 +1806,6 @@ int main(int argc, char **argv) {
             std::string().swap(w.trace);
             w.a.shared_sequence.reset();
           }
-      }
-      if (!unsupported.empty()) {
-        // Project the emitted draft interval back to the runs it overlaps,
-        // excluding prefix and context used only to plan a regional call.
-        const auto begin = std::upper_bound(prefix.begin(), prefix.end(), crop_begin);
-        const auto end = std::lower_bound(prefix.begin(), prefix.end(), crop_end);
-        check_coverage(name, work, unsupported,
-                       {size_t(begin - prefix.begin() - 1), size_t(end - prefix.begin())});
       }
       if (o.polish || extend || !o.cram.empty()) {
         parallel(work.size(), o.threads, [&](size_t i) {

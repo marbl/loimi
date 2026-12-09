@@ -36,7 +36,10 @@ storage lifetimes and original placement order, not just its final sequence.
 - Regional offset validation uses the same separated layout windows as a
   full-tig run. The truncation guard checks only the HPC runs overlapping the
   emitted draft crop. Keep failed HPC alignments in the guard's expected
-  coverage so alignment failures cannot hide a long evidence gap.
+  coverage so alignment failures cannot hide a long evidence gap. A recovered
+  placement uses its validated coordinates for voting inside guard intervals
+  and its original layout interval for the guard. Release failed unique read
+  sequences after the guard has decided whether they are needed for recovery.
 - Run calling tries qualifying unique tiers in user order, then qualifying
   pooled evidence within each tier, then sparse fallback. No cross-tier pooling.
   End extension deliberately has no sparse fallback. Polishing has its own

@@ -18,17 +18,22 @@ int main() {
     const size_t limit = unsupported_run_limit;
     const std::vector<HpcInterval> holes = {{100, 100 + limit}};
     std::vector<HpcInterval> reads = {{0, 200 + limit}, {0, 200 + limit}};
-    check(covered_evidence_gap(holes, reads).end == 0, "Low expected depth must not fail");
+    check(covered_evidence_gaps(holes, reads).empty(), "Low expected depth must not fail");
     reads.push_back({100, 100 + limit / 2});
     reads.push_back({100 + limit / 2, 100 + limit});
-    auto gap = covered_evidence_gap({{0, 20}, holes.front()}, reads);
-    check(gap.begin == 100 && gap.end == 100 + limit, "Guard missed a covered evidence hole");
-    check(covered_evidence_gap({{101, 100 + limit}}, reads).end == 0,
+    auto gap = covered_evidence_gaps({{0, 20}, holes.front()}, reads);
+    check(gap.size() == 1 && gap.front().begin == 100 && gap.front().end == 100 + limit,
+          "Guard missed a covered evidence hole");
+    check(covered_evidence_gaps({{101, 100 + limit}}, reads).empty(),
           "A clipped hole below the threshold must not fail");
     ++reads.back().begin;
-    check(covered_evidence_gap(holes, reads).end == 0,
+    check(covered_evidence_gaps(holes, reads).empty(),
           "Separate stretches of expected coverage must not be added together");
-    check(covered_evidence_gap(holes, {}).end == 0, "An uncovered hole must not fail");
+    check(covered_evidence_gaps(holes, {}).empty(), "An uncovered hole must not fail");
+    auto multiple = covered_evidence_gaps({{0, limit}, {2 * limit, 3 * limit}},
+                                          std::vector<HpcInterval>(3, {0, 3 * limit}));
+    check(multiple.size() == 2 && multiple.back().begin == 2 * limit,
+          "One covered gap must not hide another");
   }
 
   {

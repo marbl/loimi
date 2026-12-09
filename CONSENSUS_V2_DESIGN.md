@@ -71,7 +71,18 @@ equivalent offsets without implying that a biological copy was identified.
 If the final candidate set fits one phase of an exact repeat, a split vote
 can choose a contained origin with independent support in one tier. Votes
 for different copies never add to the support reported for the chosen
-origin. Competing phases still require a decisive placement.
+origin. An isolated outlier can suggest a different phase even when the
+rest of the reads agree. In that case at least 75% of the informative
+molecules in the deciding tier must vote exclusively for the same phase.
+Copy selection still uses the support for each individual offset.
+
+The layout and template can agree in one part of a tig and diverge in
+another, for example by representing different numbers of repeat copies.
+The global offset remains the default. When the truncation guard detects a
+covered evidence gap, nearby failed unique placements can recover locally.
+Exact anchors must agree across the read overlap and the resulting alignment
+must pass the same HPC error limit. Recovered length votes are restricted to
+the qualifying gap intervals, preserving all other draft calls.
 
 ## Separate placement evidence from read priority
 
@@ -88,12 +99,14 @@ An incorrect offset can leave a long stretch with no observed lengths even
 though the layout predicts coverage there. Expanding each of those runs to
 one base can substantially shorten the draft and compromise end extension.
 After repeat refinement, the truncation guard compares long evidence gaps
-with placement intervals in the inferred coordinate system. It stops the run
-before publishing output if an emitted stretch of at least 50,000 unsupported
-runs has three or more eligible unique placements covering every run. Failed
-HPC alignments count toward expected depth. This gives the check independent
-evidence of where support should exist and preserves the usual fallback in
-genuinely sparse regions.
+with placement intervals in the inferred coordinate system. An emitted stretch
+of at least 50,000 unsupported runs with three eligible unique placements at
+every run triggers a local recovery attempt. If a qualifying gap remains,
+Loimi stops before publishing output. Failed HPC alignments count toward
+expected depth, and recovered reads still count at
+their original layout positions for this check. This gives the check
+independent evidence of where support should exist and preserves the usual
+fallback in genuinely sparse regions.
 
 Matching HPC columns supply length observations. Local error filtering
 allows clean portions of an imperfect read to contribute without letting a

@@ -66,7 +66,8 @@ Options parse_options(int argc, char **argv) {
              "paths.fa\n"
              "  --tier 'hifi=hifi_*' --tier 'other=*' --output PREFIX [options]\n"
              "--template-hpc FILE   Required when package has no embedded HPC bases\n"
-             "Template offsets are inferred per tig; singleton reads pass through directly.\n"
+             "--layout-offsets FILE  Use Verkko offsets when the HPC template length matches\n"
+             "Infer missing or mismatched offsets; singleton reads pass through directly.\n"
              "Output names are tig + eight-digit packaged tig ID (e.g. tig00000109).\n"
              "--region TIG:BEGIN-END  One tig, zero-based half-open uncompressed draft bases\n"
              "--region-flank N      Context in bases/runs (default 100000; region mode only)\n"
@@ -110,6 +111,8 @@ Options parse_options(int argc, char **argv) {
       o.input = value();
     else if (a == "--template-hpc")
       o.templates = value();
+    else if (a == "--layout-offsets")
+      o.layout_offsets = value();
     else if (a == "--region")
       parse_region(o, value());
     else if (a == "--region-flank")

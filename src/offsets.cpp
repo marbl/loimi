@@ -19,6 +19,55 @@ constexpr double missing_overlap_penalty = .01;
 constexpr double indistinguishable_score_slack = .001;
 constexpr size_t max_offset_loci = 128;
 } // namespace
+
+std::optional<int64_t> recover_hpc_start(const std::string &q, const std::string &ref,
+                                         int64_t predicted) {
+  constexpr int64_t anchor = 31, samples = 12, min_span = 1000;
+  const int64_t q_begin = std::max<int64_t>(0, -predicted);
+  const int64_t q_end = std::min<int64_t>(q.size(), int64_t(ref.size()) - predicted);
+  if (q_end - q_begin < min_span)
+    return {};
+
+  struct Hit {
+    int64_t query_pos, start;
+  };
+  std::vector<Hit> hits;
+  std::vector<int64_t> starts;
+  const std::string_view reference(ref);
+  for (int64_t i = 0; i < samples; ++i) {
+    const int64_t qpos = q_begin + (q_end - q_begin - anchor) * i / (samples - 1);
+    const int64_t center = predicted + qpos;
+    const int64_t lo = std::max<int64_t>(0, center - offset_search_radius);
+    const int64_t hi = std::min<int64_t>(ref.size(), center + offset_search_radius + anchor);
+    const auto nearby = reference.substr(lo, hi - lo);
+    const auto seed = std::string_view(q).substr(qpos, anchor);
+    auto p = nearby.find(seed);
+    if (p == std::string_view::npos || nearby.find(seed, p + 1) != std::string_view::npos)
+      continue;
+    auto start = lo + int64_t(p) - qpos;
+    hits.push_back({qpos, start});
+    starts.push_back(start);
+  }
+  int64_t start;
+  try {
+    start = offset_cluster(std::move(starts), 3, offset_local_span);
+  } catch (const std::runtime_error &) {
+    return {};
+  }
+  if (std::abs(start - predicted) <= offset_local_span)
+    return {};
+  // Disallow a short island of matching sequence from relocating a long read.
+  int64_t first = q_end, last = q_begin;
+  for (auto hit : hits)
+    if (std::abs(hit.start - start) <= offset_local_span) {
+      first = std::min(first, hit.query_pos);
+      last = std::max(last, hit.query_pos);
+    }
+  if (last - first < (q_end - q_begin) / 2)
+    return {};
+  return start;
+}
+
 std::vector<int64_t> internal_offsets(const std::string &q, const std::string &r, int64_t begin) {
   const size_t width = std::min<size_t>(5000, r.size() / 4);
   std::vector<int64_t> result;
@@ -553,6 +602,7 @@ OffsetChoice choose_joint_offset(const std::vector<int64_t> &candidates,
     tiers.insert(row.tier);
   }
   std::map<int, std::vector<size_t>> votes, unique_votes;
+  std::map<int, std::vector<std::vector<size_t>>> phase_ballots;
   std::map<int, size_t> informative;
   for (auto tier : tiers) {
     votes[tier].resize(n);
@@ -592,13 +642,18 @@ OffsetChoice choose_joint_offset(const std::vector<int64_t> &candidates,
     }
     double best = *std::min_element(cost.begin(), cost.end());
     ++informative[tier];
+    std::vector<size_t> ballot;
     for (size_t i = 0; i < n; ++i)
       // Near-equal alignments support both hypotheses, never an arbitrary
       // winner.
       if (cost[i] <= best + indistinguishable_score_slack) {
         ++votes[tier][i];
         unique_votes[tier][i] += unique[i];
+        if (repeat_layout_length)
+          ballot.push_back(i);
       }
+    if (repeat_layout_length)
+      phase_ballots[tier].push_back(std::move(ballot));
   }
   std::vector<size_t> support(n);
   for (auto tier : tiers)
@@ -687,12 +742,35 @@ OffsetChoice choose_joint_offset(const std::vector<int64_t> &candidates,
   // first qualifying tier. Never sum per-copy votes or invent a new origin.
   if (adaptive && repeat_layout_length >= reference.size() && repeat_layout_length) {
     const size_t exact_period = template_repeat_period(reference);
-    if (single_repeat_phase(candidates, exact_period)) {
+    if (exact_period) {
+      const bool all_one_phase = single_repeat_phase(candidates, exact_period);
       const auto last_origin = int64_t(repeat_layout_length - reference.size());
       for (auto tier : tiers) {
+        // An isolated alignment can introduce a spurious phase. Count each
+        // molecule once across copies of the same phase, and require at least
+        // three quarters of the informative tier to support a single phase.
+        // A molecule consistent with another phase cannot corroborate this
+        // decision. Count copy-level votes separately when choosing an origin.
+        std::vector<bool> accepted(n, all_one_phase);
+        const auto width = std::min<int64_t>(20, exact_period / 4);
+        if (!all_one_phase)
+          for (size_t i = 0; i < n; ++i) {
+            auto in_phase = [&](size_t j) {
+              const int64_t period = exact_period;
+              const auto distance = (candidates[j] - candidates[i]) % period;
+              return (distance + period) % period <= width;
+            };
+            size_t exclusive = 0;
+            for (const auto &ballot : phase_ballots[tier])
+              exclusive += std::all_of(ballot.begin(), ballot.end(), in_phase);
+            if (exclusive >= 3 && exclusive * 4 >= informative[tier] * 3)
+              for (size_t j = 0; j < n; ++j)
+                accepted[j] = accepted[j] || in_phase(j);
+          }
         size_t best = n;
         for (size_t i = 0; i < n; ++i) {
-          if (candidates[i] < 0 || candidates[i] > last_origin || votes[tier][i] < 3)
+          if (!accepted[i] || candidates[i] < 0 || candidates[i] > last_origin ||
+              votes[tier][i] < 3)
             continue;
           if (best == n ||
               std::make_tuple(votes[tier][i], unique_votes[tier][i], -candidates[i]) >

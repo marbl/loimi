@@ -54,6 +54,11 @@ build/bin/hpc-consensus \
   `piece000109`. If the package contains template bases, they can supply the
   template and must agree with any matching FASTA entry. Output names use
   the canonical form `tig00000109`.
+- `--layout-offsets packages.offsets.csv` uses the offsets written by Verkko.
+  Use the CSV from the same layout and package build. Loimi joins rows by
+  numeric tig ID and uses the signed HPC offset when the full template length
+  matches. It logs when a row is absent or the length differs and infers
+  the offset in those cases. The offset TSV labels imported rows `LAYOUT_CSV`.
 - List `--tier [LABEL=]GLOB` in priority order and quote the globs. The first
   match against the full packaged read name wins. Change the patterns to
   match your package. Unmatched eligible reads cause an error unless you
@@ -79,11 +84,12 @@ internal crop edge does not qualify for end extension.
 
 ### Offset calculation and read alignment
 
-Loimi aligns HPC reads to infer the layout coordinate of template position
-zero. It subtracts this signed offset from each read's placement. It first
-looks for agreement among uniquely placed reads. For templates of at least
-262,144 runs with enough unique reads, Loimi cross-checks the initial offset
-using up to four reads in each of four layout windows. A replacement must
+Loimi subtracts the signed offset of template position zero from each layout
+placement. It uses Verkko's offset when supplied and length-checked. For
+inference, it first looks for agreement among uniquely placed reads. With
+enough unique reads, Loimi cross-checks the initial offset using up to four
+reads in each of four layout windows. The minimum template length is four
+times the 65,536-run search radius. A replacement must
 pass read-overlap checks in at least two windows and at least three quarters
 of the informative windows.
 
@@ -91,8 +97,10 @@ If the initial anchors fail, Loimi compares candidate offsets against
 layout-constrained read overlaps. Rescue can use multiply placed reads
 without changing their voting eligibility. Sparse cases can use fewer
 supporting reads when those reads distinguish the placement. In an exact
-repeat, candidates that agree on phase can resolve to a contained copy
-supported by at least three independent molecules in one tier. An unresolved
+repeat, candidates can resolve to a contained copy supported by at least
+three independent molecules in one tier. If some candidates have a different
+phase, the final rescue requires at least 75% of the informative molecules
+in the deciding tier to support the same phase exclusively. An unresolved
 offset stops the run.
 
 Reads that cross the template boundary are aligned to its overlapping portion
@@ -121,12 +129,16 @@ The preferred depth is five (`--min-run-support`). `--unique-only` excludes
 multiply placed votes. Uniqueness is based on the stored placement count and
 distinct occurrences in the package. A repeat placement can still help infer
 the offset even when it cannot vote. A run without evidence defaults to one
-base (`--missing-run one`), or fails with `--missing-run error`. Loimi also
-stops before publishing output if at least 50,000 consecutive runs have no length
-evidence despite at least three eligible unique placements predicted to
-cover each run. Reads that failed HPC alignment still count toward expected
-coverage. This check applies only to the emitted draft region. The error
-reports the tig and a zero-based, half-open interval in HPC template coordinates.
+base (`--missing-run one`), or fails with `--missing-run error`.
+
+The truncation guard checks the emitted draft for stretches of at least
+50,000 unsupported runs with at least three eligible unique placements
+expected at every run. Only then does Loimi retry nearby failed unique
+placements, using exact anchors within 65,536 runs of the predicted position.
+Recovered reads supply draft lengths only inside those stretches. Their original
+placements still count toward expected coverage. If a qualifying gap remains
+after the retry, Loimi stops before publishing output and reports the tig and
+the zero-based, half-open HPC interval.
 
 The empirical call is the most common run length. Ties favor the length with
 the lowest total absolute distance to the observations, then the shorter

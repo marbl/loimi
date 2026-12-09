@@ -23,6 +23,16 @@ int main() {
     sequence += base;
   }
   auto reference = sequence.substr(3000, 6000);
+  // Recovery is local and requires independent anchors across the overlap.
+  auto misplaced = sequence.substr(4000, 4000);
+  check(recover_hpc_start(misplaced, sequence, 7000) == 4000);
+  check(recover_hpc_start(misplaced, sequence, 1000) == 4000);
+  check(!recover_hpc_start(misplaced, sequence, 4000));
+  check(!recover_hpc_start(misplaced, sequence + sequence, 7000));
+  check(!recover_hpc_start(sequence.substr(0, 2000) + sequence.substr(8000, 2000), sequence, 4000));
+  check(recover_hpc_start(sequence.substr(8500), sequence, 9500) == 8500);
+  check(recover_hpc_start(std::string(1000, 'N') + sequence.substr(0, 3000), sequence, 1500) ==
+        -1000);
   check(discover_offsets("ACGT", "CG", 0, .15).empty());
   check(!validate_offset_overlap("ACGT", "CG", 0, 4, 1, .15));
   // HG06807 part025/tig48: nearly periodic template with one distinguishing
@@ -375,6 +385,22 @@ int main() {
   aliases[0].unique = aliases[1].unique = aliases[2].unique = false;
   aliases[3].unique = aliases[4].unique = aliases[5].unique = false;
   check(rejects_split(split_copies, aliases, periodic, periodic.size() + 2500));
+
+  // Part005/tig359: copy votes can split even with a decisive phase. One
+  // outlier must not veto it, and two technologies cannot double-count a read.
+  std::vector<int64_t> phase_copies = {970, 1945, 1430};
+  auto phase_reads = split_reads;
+  for (auto &r : phase_reads)
+    r.scores.push_back({});
+  phase_reads.push_back({"outlier", 0, false, {{}, {}, {5536, 0}}});
+  auto phase_choice = choose_joint_offset(phase_copies, phase_reads, periodic, rescue_policy,
+                                          periodic.size() + 2500);
+  check(phase_choice.value == 970 && phase_choice.repeat_period == 971 &&
+        phase_choice.support == 3 && phase_choice.informative == 7);
+  check(rejects_split(phase_copies, phase_reads, broken, broken.size() + 2500));
+  phase_reads.push_back({"outlier2", 0, false, {{}, {}, {5536, 0}}});
+  phase_reads.push_back({"outlier3", 0, false, {{}, {}, {5536, 0}}});
+  check(rejects_split(phase_copies, phase_reads, periodic, periodic.size() + 2500));
 
   for (size_t period : {127u, 971u, 2003u}) {
     auto unit = sequence.substr(0, period);

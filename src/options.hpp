@@ -10,7 +10,7 @@ size_t parse_coordinate(const std::string &text);
 struct Options {
   // These defaults are part of the CLI contract; update help, README, and tests
   // together whenever changing an algorithmic threshold or resource policy.
-  std::string input, templates, output, cram;
+  std::string input, templates, layout_offsets, output, cram;
   std::string evidence_sites, evidence_exclude_reads;
   bool evidence_read_votes = false; // Opt-in per-placement diagnostic; never changes votes.
   bool repeat_refine = false;       // Optional bounded repeat correspondence repair.

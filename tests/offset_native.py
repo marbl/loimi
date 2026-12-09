@@ -9,11 +9,14 @@ exe = pathlib.Path(sys.argv[1])
 tools = pathlib.Path(sys.argv[2]) / 'build/bin'
 
 
-def run(args):
+def run(args, expected_error=None):
     # Legacy tiny fixtures cannot supply the production 500-bp flank.
     if str(args[0]) == str(exe):
         args = [*args, "--no-hp-flank-filter", "--no-hp-realign"]
     p = subprocess.run(list(map(str, args)), capture_output=True, text=True, cwd=root)
+    if expected_error:
+        assert p.returncode == 1 and expected_error in p.stderr, p.stdout + p.stderr
+        return p.stderr
     assert p.returncode == 0, p.stdout + p.stderr
     return p.stdout + p.stderr
 
@@ -136,6 +139,31 @@ with tempfile.TemporaryDirectory(prefix='hpc-offset-') as temporary:
             methods = (root/(label+'.template-offsets.tsv')).read_text()
             assert 'LAYOUT_OVERLAP' in methods or 'TEMPLATE_ANCHOR' in methods, methods
 
+    # The supplied offsets use package IDs and the full template length,
+    # including in a regional run. Bad lengths and missing rows use inference.
+    offset_csv = root/'offsets.csv'
+    offset_csv.write_text('tig_id,piece,template_offset_hpc,template_hpc_length\n'
+                          '1,fixturea,3000,6000\n'
+                          '2,fixtureb,-5000,6001\n'
+                          '6,fixturef,732,2928\n')
+    args = [exe, '--import', package, '--template-hpc', root/'template.fa',
+            '--tier', 'LA=reads_LA*', '--tier', 'UL=reads_UL*', '--no-extend-ends',
+            '--layout-offsets', offset_csv]
+    log = run(args + ['--output', root/'imported'])
+    assert 'using template offset 3000 from layout CSV' in log, log
+    assert 'layout CSV length 6001 differs from HPC template length 6000' in log, log
+    assert 'inferring template offset (no layout CSV row)' in log, log
+    assert (root/'imported.fasta').read_bytes() == (root/'full.fasta').read_bytes()
+    rows = (root/'imported.template-offsets.tsv').read_text().splitlines()[1:]
+    assert [row.split('\t')[0] for row in rows if row.endswith('\tLAYOUT_CSV')] == [
+        'tig00000001', 'tig00000006']
+    log = run(args + ['--output', root/'imported-region', '--region', 'tig00000006:0-1000'])
+    assert 'using template offset 732 from layout CSV' in log, log
+    assert (root/'imported-region.fasta').read_bytes() == (root/'periodic.fasta').read_bytes()
+    log = run(args + ['--output', root/'mismatch-region', '--region', 'tig00000002:0-1000'])
+    assert 'layout CSV length 6001 differs from HPC template length 6000' in log, log
+    assert (root/'mismatch-region.fasta').read_bytes() == (root/'region.fasta').read_bytes()
+
     # Six early reads agree on one origin. Either three distant windows
     # contradict it, or a single anomalous window does (the control).
     backbone = ['A']
@@ -178,3 +206,57 @@ with tempfile.TemporaryDirectory(prefix='hpc-offset-') as temporary:
             row = (fixture/(label+'.template-offsets.tsv')).read_text().splitlines()[1].split('\t')
             assert int(row[1]) == expected_offset, log
             assert (row[-1] == 'SPATIAL_VALIDATION') == (case == 'distributed'), log
+
+    # A single origin is correct at the start, while placed reads in the
+    # second half have a 14-kb layout shift. Long covered holes trigger
+    # recovery, while a subthreshold hole and a short crop do not.
+    for shift, transition in ((14000, 90000), (-14000, 90000), (None, 90000),
+                              (14000, 153000)):
+        fixture = root / f'local-shift-{shift}-{transition}'
+        fixture.mkdir()
+        fragment = backbone[:195000]
+        read_fasta, rows = [], []
+        for begin in range(0, 183000, 3000):
+            end = min(begin + 18000, len(fragment))
+            name = f'LA{begin}'
+            seq = ''.join(base * (2 if base == 'G' else 1) for base in fragment[begin:end])
+            if shift is None and begin >= transition:
+                seq = seq[::-1]
+            delta = (shift or 0) if begin >= transition else 0
+            left, right = begin + delta, end + delta
+            if (begin // 3000) % 2:
+                seq = seq.translate(str.maketrans('ACGT', 'TGCA'))[::-1]
+                left, right = right, left
+            read_fasta.append(f'>{name}\n{seq}\n')
+            rows.append(f'reads_{name}\t{left}\t{right}\t1\n')
+        (fixture/'reads.fa').write_text(''.join(read_fasta))
+        (fixture/'template.fa').write_text(f'>1\n{fragment}\n')
+        (fixture/'layout').write_text('tig\tshift\nlen\t220000\n' +
+                                      f'rds\t{len(rows)}\n' + ''.join(rows) + 'end\n')
+        run([tools/'sqStoreCreate', '-o', fixture/'store', '-minlength', '1',
+             '-raw', '-pacbio', 'reads', fixture/'reads.fa'])
+        run([tools/'layoutToPackage', '-layout', fixture/'layout', '-store', fixture/'store',
+             '-partition', '10', '1', '2', '-output', fixture/'part#.cnspack'])
+        package, = [p for p in fixture.glob('*.cnspack') if p.stat().st_size]
+        log = run([exe, '--import', package, '--template-hpc', fixture/'template.fa',
+                   '--tier', 'LA=reads_LA*', '--threads', '2', '--no-extend-ends',
+                   '--output', fixture/'full'],
+                  expected_error='Unsupported HPC stretch' if shift is None else None)
+        if shift is None:
+            assert not (fixture/'full.fasta').exists(), log
+            continue
+        assert 'inferred template offset 0' in log, log
+        calls = [line.split('\t') for line in
+                 (fixture/'full.run-calls.tsv').read_text().splitlines()[1:]]
+        if transition == 153000:
+            assert 'truncation guard triggered' not in log, log
+            assert any(row[6] == 'NO_EVIDENCE' for row in calls[169000:180000]), log
+            continue
+        assert 'truncation guard triggered' in log and 'recovered HPC placements' in log, log
+        for begin, end in ((0, 80000), (125000, 160000)):
+            assert all(row[6] != 'NO_EVIDENCE' and int(row[5]) == (2 if row[4] == 'G' else 1)
+                       for row in calls[begin:end]), (shift, begin, end, log)
+        log = run([exe, '--import', package, '--template-hpc', fixture/'template.fa',
+                   '--tier', 'LA=reads_LA*', '--threads', '2', '--no-extend-ends',
+                   '--region', 'tig00000001:150000-165000', '--output', fixture/'region'])
+        assert 'truncation guard triggered' not in log, log

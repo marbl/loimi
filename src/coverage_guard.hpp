@@ -15,10 +15,10 @@ inline constexpr int64_t expected_unique_depth = 3;
 
 // The unsupported intervals are sorted and disjoint. Expected intervals are
 // one per eligible unique read, including reads that failed HPC alignment.
-// Return the first long intersection with sustained expected depth, or {}.
+// Return long intersections with sustained expected depth in template order.
 // No chromosome-length depth array is needed.
-inline HpcInterval covered_evidence_gap(const std::vector<HpcInterval> &unsupported,
-                                        const std::vector<HpcInterval> &expected) {
+inline std::vector<HpcInterval> covered_evidence_gaps(const std::vector<HpcInterval> &unsupported,
+                                                      const std::vector<HpcInterval> &expected) {
   if (unsupported.empty())
     return {};
   struct Event {
@@ -35,6 +35,7 @@ inline HpcInterval covered_evidence_gap(const std::vector<HpcInterval> &unsuppor
     }
   }
   std::sort(events.begin(), events.end(), [](auto a, auto b) { return a.pos < b.pos; });
+  std::vector<HpcInterval> result;
   int64_t depth = 0;
   size_t covered_begin = 0, gap = 0;
   for (size_t i = 0; i < events.size();) {
@@ -51,13 +52,13 @@ inline HpcInterval covered_evidence_gap(const std::vector<HpcInterval> &unsuppor
         size_t begin = std::max(covered_begin, unsupported[gap].begin);
         size_t end = std::min(pos, unsupported[gap].end);
         if (begin < end && end - begin >= unsupported_run_limit)
-          return {begin, end};
+          result.push_back({begin, end});
         if (unsupported[gap].end > pos)
           break;
         ++gap;
       }
     }
   }
-  return {};
+  return result;
 }
 } // namespace hpc

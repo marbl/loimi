@@ -142,6 +142,9 @@ trigger the guard and leave the FASTA unpublished.
 Terminal regressions also cover reads ending at the template edge without any
 overhang, default two-molecule extension versus one-molecule rejection and an
 explicit higher support threshold, and tied one-sided boundary endpoints.
+Native fixtures trim unsupported sequence at both ends, check reverse-strand
+CRAM coordinates and NM/MD, and compare telomere extension after trimming
+with extension from the identical supported core.
 Negative cases preserve inward flank/adjacent-match requirements, interior
 short-read filtering, and two-sided placement ambiguity rejection.
 

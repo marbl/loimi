@@ -40,6 +40,10 @@ storage lifetimes and original placement order, not just its final sequence.
   placement uses its validated coordinates for voting inside guard intervals
   and its original layout interval for the guard. Release failed unique read
   sequences after the guard has decided whether they are needed for recovery.
+- Trim unsupported biological ends after the guard and before lifting raw
+  alignments. Trimmed HPC runs occupy zero draft bases. Convert excluded query
+  runs to oriented raw soft clips so extension can use read-supported overhangs.
+  Keep packaged clipping excluded from extension.
 - Run calling tries qualifying unique tiers in user order, then qualifying
   pooled evidence within each tier, then sparse fallback. No cross-tier pooling.
   End extension deliberately has no sparse fallback. Polishing has its own

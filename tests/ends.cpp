@@ -2,6 +2,7 @@
 // Terminal path repair must recover seed errors without changing the interior,
 // violating tier precedence, or counting a clipped final run as full evidence.
 #include "core.hpp"
+#include "end_splice.hpp"
 #include <algorithm>
 #include <random>
 #include <stdexcept>
@@ -52,6 +53,27 @@ static std::string extend(const std::vector<Input> &input, bool left = false, si
 }
 
 int main() {
+  const std::string splice(500, '=');
+  check(supported_end_splice(splice), "Exact overlap rejected");
+  for (char op : {'X', 'I', 'D'}) {
+    auto edited = splice;
+    edited[494] = op;
+    check(supported_end_splice(edited), "Single edit before the exact join rejected");
+    edited[495] = op;
+    check(!supported_end_splice(edited), "An edit within five columns of the join was accepted");
+    edited[494] = '=';
+    check(!supported_end_splice(edited), "An inexact join was accepted");
+    edited[495] = '=';
+    edited[0] = op;
+    edited[488] = op;
+    check(!supported_end_splice(edited), "Two edits in the 500-column overlap were accepted");
+    check(supported_end_splice(edited.substr(1) + "="), "An edit outside the overlap was counted");
+  }
+  check(supported_end_splice("=X====="), "A short overlap with an exact join was rejected");
+  check(supported_end_splice("==="), "An entirely exact short overlap was rejected");
+  check(!supported_end_splice("X=="), "An inexact short overlap was accepted");
+  check(!supported_end_splice(""), "An empty splice was accepted");
+
   // ACG has several equally good prefix endpoints in ACTG. These tails are
   // already anchored; rejecting them all would erase supported AC evidence.
   const std::string lead = "GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCT";

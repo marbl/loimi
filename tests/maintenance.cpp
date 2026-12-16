@@ -39,6 +39,9 @@ int main() {
   check(defaults.hp_realign && defaults.hp_flank_bases == 500 && defaults.linked_events &&
             !defaults.no_extend,
         "Polishing defaults include HP refinement, linked events and extension");
+  check(defaults.max_end_extension == 50000, "End extension defaults to 50 kb per end");
+  check(options({"--max-end-extension", "10000"}).max_end_extension == 10000,
+        "Explicit end extension cap overrides the default");
   auto disabled = options({"--polish-non-hpc", "--no-hp-realign", "--no-hp-flank-filter",
                            "--no-linked-events", "--no-extend-ends"});
   check(!disabled.hp_realign && !disabled.hp_flank_bases && !disabled.linked_events &&

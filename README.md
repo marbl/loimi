@@ -74,7 +74,7 @@ with or without polishing. `--help` lists the available options.
 ### Run a region
 
 Use `--region tig00000109:0-10000000` to process the first 10 Mb of a tig in
-zero-based, half-open uncompressed draft coordinates. `--region-flank` controls
+zero-based, half-open draft coordinates before terminal trimming. `--region-flank` controls
 the context, with a default of 100,000. The caller still scans the package and
 processes the template prefix through the requested end to establish raw
 coordinates. FASTA, CRAM, and VCF coordinates are relative to the crop. An
@@ -128,10 +128,12 @@ For each run, Loimi searches the tiers in this order.
 The preferred depth is five (`--min-run-support`). `--unique-only` excludes
 multiply placed votes. Uniqueness is based on the stored placement count and
 distinct occurrences in the package. A repeat placement can still help infer
-the offset even when it cannot vote. A run without evidence defaults to one
-base (`--missing-run one`), or fails with `--missing-run error`.
+the offset even when it cannot vote. With the default `--missing-run one`,
+Loimi trims consecutive unsupported runs from the biological ends. Internal
+unsupported runs remain one base each. A tig with no supported runs fails.
+`--missing-run error` fails on any unsupported run before trimming.
 
-The truncation guard checks the emitted draft for stretches of at least
+Before trimming, the truncation guard checks the draft for stretches of at least
 50,000 unsupported runs with at least three eligible unique placements
 expected at every run. Only then does Loimi retry nearby failed unique
 placements, using exact anchors within 65,536 runs of the predicted position.
@@ -146,17 +148,21 @@ length.
 
 #### Optional run-length model
 
-Use `--tier-model LA=models/revio.run-model.tsv` to calibrate the selected
-tier's run-length histogram. This is a discrete conditional probability
-table. For each base and candidate true length, it gives the probability of
-each observed length. Loimi calls the true length that maximizes the summed
-log likelihood of the observations, with no length prior. Loimi uses the
-empirical call for unmodeled bases, low depth, and modal lengths outside the
-calibrated range.
+Models affect the length estimate after tier selection. For each base and
+candidate true length, Loimi sums the log likelihood of the observed read
+lengths and chooses the best candidate without a length prior.
 
-Models affect the length estimate after tier selection. The bundled model is
-for Revio HiFi reads. Verkko passes it for the LA tier. Direct runs select a
-model explicitly and can supply a different model for each tier.
+- `--tier-model LA=models/revio.run-model.tsv` selects the original Revio
+  HiFi model passed by Verkko.
+- `--tier-model LA=models/revio-49bp.run-model.tsv` selects the Revio fit
+  with smoothed signed length errors for longer A/T runs. It preserves the
+  original estimates for modal A lengths through 32 bp, modal T lengths
+  through 31 bp, and all C/G lengths. The extension uses at least five
+  observations and applies only to modal lengths through 49 bp. Beyond
+  49 bp, the original empirical mode still applies.
+
+Direct runs can supply a different model for each tier. The selected model
+also applies when polishing re-estimates a homopolymer length.
 
 ### Repeat refinement
 
@@ -171,14 +177,20 @@ exceed a limit or lack support keep the original calls.
 
 ### End extension and polishing
 
-End extension uses anchored read overhangs clipped at a true template end.
+Under the default missing-run policy, Loimi trims unsupported template runs,
+including leading and trailing Ns, before raw alignment. End extension uses
+anchored read overhangs at the trimmed biological end, including query bases
+clipped during trimming.
 The caller starts with a seed from the first adequately supported tier,
 repairs the seed path with read evidence, and stops its call at the first
 unsupported run. An alternate seed can add a supported continuation if it
-aligns from the same boundary and matches where it joins the called prefix.
+aligns from the same boundary and agrees across the final 500 alignment
+columns before the join, or the full overlap if shorter. This check allows
+one single-base indel or substitution and requires exact matches in the final
+five columns, or across the entire overlap if it is shorter than five.
 Each added run requires two distinct read IDs by default. Use
 `--min-end-support` to change that depth and `--max-end-extension` to change
-the default cap of 10,000 raw bases per end. `--no-extend-ends` disables this
+the default cap of 50,000 raw bases per end. `--no-extend-ends` disables this
 step during polishing.
 
 Polishing makes one pass over raw alignments to the draft. It calls supported
@@ -209,7 +221,9 @@ Files use the `--output PREFIX` unless a separate CRAM path is specified.
 
 VCF positions are one-based against the saved draft. To compare a run-call
 coordinate with that draft after left extension, add `left_added` from
-`.end-extensions.tsv`. Regional run calls for multi-read tigs include the
+`.end-extensions.tsv`. Trimmed template runs retain their HPC indexes in
+`.run-calls.tsv` and have length zero at the corresponding draft boundary.
+Regional run calls for multi-read tigs include the
 processed prefix and context. If a run fails, inspect the retained
 `PREFIX.work.*` staging directory.
 
@@ -239,7 +253,17 @@ Model files use the header `HPC_RUN_MODEL_V1 OBSERVED_MAX MINIMUM_DEPTH`,
 followed by rows of `BASE TRUE_LENGTH TRAINING_LOCI` and probabilities for
 observed lengths 0 through `OBSERVED_MAX`. The last bin includes larger
 observations. For each modeled base, true lengths are contiguous from one.
-[scripts/calibrate_runs.py](scripts/calibrate_runs.py) trains tables from
+
+`HPC_RUN_MODEL_V2` retains the same primary rows and adds
+`TAIL_RADIUS OUTLIER_FRACTION MIN_OUTLIER_BINS` to the header. Each additional
+`tail BASE TRUE_LENGTH ERROR PROBABILITY ...` row gives a distribution of
+signed read length minus true length. The tail applies only when the
+modal length is outside the primary range and has a corresponding tail row.
+It scores tail candidates within the given radius of the mode. The outlier
+mass is divided among at least `MIN_OUTLIER_BINS` lengths, or as many bins
+as the longest observation if it is larger.
+
+[scripts/calibrate_runs.py](scripts/calibrate_runs.py) trains V1 tables from
 truth-labeled evidence and evaluates them on separate windows. Its
 `--help` describes the entry point, and the script validates the input
 manifest and evidence files.

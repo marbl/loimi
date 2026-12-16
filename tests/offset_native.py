@@ -110,7 +110,6 @@ with tempfile.TemporaryDirectory(prefix='hpc-offset-') as temporary:
     assert len(packages) == 1, package_log
     package = packages[0]
     for label, flags in [('full', []), ('region', ['--region', 'tig00000002:0-1000']),
-                         ('unique_only', ['--unique-only']),
                          ('sparse_tiers', ['--region', 'tig00000004:0-1000']),
                          ('zero_unique', ['--region', 'tig00000003:0-1000']),
                          ('sparse_unique', ['--region', 'tig00000005:0-1000']),
@@ -126,7 +125,7 @@ with tempfile.TemporaryDirectory(prefix='hpc-offset-') as temporary:
                 'offset rescue: shared sequence proposals, offset 732' in log), log
         observed = ''.join(s for s in (root/(label+'.fasta')).read_text().splitlines()
                            if not s.startswith('>'))
-        expected = (reference * 4 + reference_e + reference_f if label in ('full', 'unique_only') else
+        expected = (reference * 4 + reference_e + reference_f if label == 'full' else
                     reference_e[:1000] if label == 'sparse_unique' else
                     reference_f[:1000] if label == 'periodic' else reference[:1000])
         assert observed == expected
@@ -135,9 +134,16 @@ with tempfile.TemporaryDirectory(prefix='hpc-offset-') as temporary:
         if label == 'periodic':
             assert 'offset rescue: shared sequence proposals, offset 732' in log, log
             assert 'REPEAT_LAYOUT' in (root/(label+'.template-offsets.tsv')).read_text()
-        if label in ('full', 'unique_only', 'zero_unique', 'sparse_tiers'):
+        if label in ('full', 'zero_unique', 'sparse_tiers'):
             methods = (root/(label+'.template-offsets.tsv')).read_text()
             assert 'LAYOUT_OVERLAP' in methods or 'TEMPLATE_ANCHOR' in methods, methods
+
+    # Tig 3 has no unique reads. It has no sequence to emit under --unique-only.
+    run([exe, '--import', package, '--template-hpc', root/'template.fa',
+         '--tier', 'LA=reads_LA*', '--tier', 'UL=reads_UL*', '--unique-only',
+         '--no-extend-ends', '--output', root/'unique_only'],
+        expected_error='No supported template runs in tig00000003')
+    assert not (root/'unique_only.fasta').exists()
 
     # The supplied offsets use package IDs and the full template length,
     # including in a regional run. Bad lengths and missing rows use inference.
@@ -199,7 +205,9 @@ with tempfile.TemporaryDirectory(prefix='hpc-offset-') as temporary:
         run([tools/'layoutToPackage', '-layout', fixture/'layout', '-store', fixture/'store',
              '-partition', '10', '1', '2', '-output', fixture/'part#.cnspack'])
         package, = [p for p in fixture.glob('*.cnspack') if p.stat().st_size]
-        for label, flags in [('full', []), ('prefix', ['--region', 'tig00000001:0-1000'])]:
+        begin = 74000 if case == 'distributed' else 5000
+        for label, flags in [('full', []),
+                             ('prefix', ['--region', f'tig00000001:{begin}-{begin+1000}'])]:
             log = run([exe, '--import', package, '--template-hpc', fixture/'template.fa',
                        '--tier', 'LA=reads_LA*', '--tier', 'UL=reads_UL*', '--threads', '2',
                        '--no-extend-ends', '--output', fixture/label, *flags])
@@ -258,5 +266,7 @@ with tempfile.TemporaryDirectory(prefix='hpc-offset-') as temporary:
                        for row in calls[begin:end]), (shift, begin, end, log)
         log = run([exe, '--import', package, '--template-hpc', fixture/'template.fa',
                    '--tier', 'LA=reads_LA*', '--threads', '2', '--no-extend-ends',
-                   '--region', 'tig00000001:150000-165000', '--output', fixture/'region'])
+                   '--region', 'tig00000001:150000-165000', '--output', fixture/'region'],
+                  expected_error='Region starts beyond draft length')
         assert 'truncation guard triggered' not in log, log
+        assert not (fixture/'region.fasta').exists()

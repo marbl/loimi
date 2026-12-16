@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT-0
 #include "core.hpp"
+#include "end_splice.hpp"
 #include "align/edlib.H"
 #include <algorithm>
 #include <cmath>
@@ -203,7 +204,7 @@ std::string call_from_seed(const Tail &seed, const std::vector<Tail> &tails, siz
 }
 // An alternative seed may propose a longer path, but cannot replace calls
 // already made from the preferred seed. Align outward from the same boundary
-// and splice only at an exact terminal match to the existing called prefix.
+// and splice only if the overlap and the join agree with the called prefix.
 void append_supported_suffix(std::string &called, const std::string &candidate, size_t limit,
                              double rate) {
   if (candidate.size() <= called.size())
@@ -214,9 +215,7 @@ void append_supported_suffix(std::string &called, const std::string &candidate, 
   }
   try {
     auto join = prefix(candidate, called, rate);
-    const size_t anchor = std::min<size_t>(12, called.size());
-    if (join.ops.size() < anchor ||
-        !std::all_of(join.ops.end() - anchor, join.ops.end(), [](char op) { return op == '='; }))
+    if (!supported_end_splice(join.ops))
       return;
     size_t end = join.query + std::min(candidate.size() - join.query, limit - called.size());
     // Preserve the extension caller's whole-run cap even if the two

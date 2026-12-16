@@ -230,7 +230,7 @@ with tempfile.TemporaryDirectory(prefix="hpc-consensus-test-") as td:
                      "--tier", "amb=fallback_ambiguous", "--tier", "high=fallback_high_*", "--tier", "low=*"]
     run(fallback_base + ["--unique-only", "--output", root / "fallback-default"])
     run(fallback_base + ["--output", root / "fallback-enabled"])
-    assert sequence(root / "fallback-default.fasta") == "AAAAACCGTTTGACT"
+    assert sequence(root / "fallback-default.fasta") == "AAAAACCGTTT"
     assert sequence(root / "fallback-enabled.fasta") == "AAAAACCGTTTGGAACCTT"
     fallback_metrics = json.loads((root / "fallback-enabled.summary.json").read_text())
     assert fallback_metrics["no_evidence_runs"] == 0 and fallback_metrics["ambiguous_run_calls"] == 4

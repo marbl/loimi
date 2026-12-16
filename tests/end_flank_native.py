@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory(prefix='hpc-end-flank-') as tmp:
     short = double(core[500:600])+core[600]*3+double(core[601:700])
     reads += [(f'short{i}',short,1500,1700) for i in range(6)]
     reads = [(n,s.translate(str.maketrans('ACGT','TGCA'))[::-1],e,b)
-             if n in ('left1','left3','right1','right3') else (n,s,b,e) for n,s,b,e in reads]
+             if n in ('left1','left3','right1','right3','short0') else (n,s,b,e) for n,s,b,e in reads]
     (root/'reads.fa').write_text(''.join(f'>{n}\n{s}\n' for n,s,_,_ in reads))
     (root/'template.fa').write_text('>1\n'+core+'\n')
     (root/'layout').write_text('tig\tends\nlen\t2500\nrds\t24\n'+''.join(
@@ -111,3 +111,106 @@ with tempfile.TemporaryDirectory(prefix='hpc-end-flank-') as tmp:
                  '--tier','all=*','--extend-ends',*flags,'--output',root/label])
             expected = double(left[1:]+core+right[:-1]) if depth==2 and minimum is None else double(core)
             assert sequence(root/(label+'.fasta')) == expected, label
+
+    # Read placements wholly inside the HPC template leave both ends uncovered.
+    # A reversed interior read must receive a POS relative to the trimmed FASTA.
+    selected = anchor_reads + [r for r in reads if r[0] == 'short0']
+    trimmed_package = package_subset('trim', selected)
+    (root/'padded.fa').write_text('>1\n'+left+core+right+'\n')
+    (root/'negative.csv').write_text(
+        'tig_id,piece,template_offset_hpc,template_hpc_length\n1,trim,-300,1800\n')
+    args = [exe,'--import',trimmed_package,'--template-hpc',root/'padded.fa',
+            '--layout-offsets',root/'negative.csv','--tier','anchor=ends_anchor*',
+            '--tier','other=*','--no-hp-flank-filter']
+    cram = ['--cram',root/'trim.cram'] if shutil.which('samtools') else []
+    run([*args,'--no-extend-ends',*cram,'--output',root/'trim'])
+    assert sequence(root/'trim.fasta') == double(core)
+    with (root/'trim.run-calls.tsv').open() as stream:
+        calls = list(csv.DictReader(stream, delimiter='\t'))
+    assert all(c['length'] == '0' and c['tier'] == 'NO_EVIDENCE'
+               for c in calls[:300]+calls[-300:])
+    run([*args,'--no-extend-ends','--region','tig00000001:200-450',
+         '--output',root/'trim-region'])
+    assert sequence(root/'trim-region.fasta') == double(core)[:150]
+    if cram:
+        records = [r.split('\t') for r in run(['samtools','view',root/'trim.cram']).stdout.splitlines()]
+        inner = next(r for r in records if r[0] == 'ends_short0')
+        assert inner[3] == '1001' and int(inner[1]) & 16, inner
+        run(['samtools','quickcheck',root/'trim.cram'])
+        result = run(['samtools','calmd',root/'trim.cram',root/'trim.fasta'])
+        assert 'different' not in result.stderr
+
+    # Reads span the unsupported graph margins, so trimming must convert the
+    # discarded query runs to overhangs. Verify both oriented telomeric tails
+    # are then extended from the retained core using real sequence evidence.
+    left_motif, right_motif = 'CCCTAA', 'TTAGGG'
+    while left_motif[-1] == core[0]:
+        left_motif = left_motif[1:] + left_motif[:1]
+    while right_motif[0] == core[-1]:
+        right_motif = right_motif[1:] + right_motif[:1]
+    left_telo, right_telo = left_motif*100, right_motif*100
+    hpc = lambda text: ''.join(b for i,b in enumerate(text) if not i or b != text[i-1])
+    left_len, right_len = len(hpc(left_telo)), len(hpc(right_telo))
+    fake_left = 'NG'*25
+    if fake_left[-1] == core[0]:
+        fake_left = fake_left[:-1]
+    fake_right = 'CN'*25 if core[-1] != 'C' else 'NC'*25
+    padded = fake_left+core+fake_right
+    terminal_reads = [(f'anchor{i}',double(core),left_len,left_len+len(core)) for i in range(6)]
+    terminal_reads += [(f'left{i}',left_telo+double(core),0,left_len+len(core)) for i in range(6)]
+    terminal_reads += [(f'right{i}',double(core)+right_telo,left_len,
+                        left_len+len(core)+right_len) for i in range(6)]
+    terminal_reads = [(n,s.translate(str.maketrans('ACGT','TGCA'))[::-1],e,b)
+                      if n.endswith('1') else (n,s,b,e) for n,s,b,e in terminal_reads]
+    (root/'telo-reads.fa').write_text(''.join(f'>{n}\n{s}\n' for n,s,_,_ in terminal_reads))
+    (root/'telo-template.fa').write_text('>1\n'+padded+'\n')
+    (root/'telo-offset.csv').write_text(
+        'tig_id,piece,template_offset_hpc,template_hpc_length\n'
+        f'1,telo,{left_len-len(fake_left)},{len(padded)}\n')
+    (root/'telo.layout').write_text('tig\ttelo\nlen\t2000\nrds\t18\n'+''.join(
+        f'telo_{n}\t{b}\t{e}\t1\n' for n,s,b,e in terminal_reads)+'end\n')
+    run([tools/'sqStoreCreate','-o',root/'telo.store','-minlength','1','-raw','-pacbio',
+         'telo',root/'telo-reads.fa'])
+    run([tools/'layoutToPackage','-layout',root/'telo.layout','-store',root/'telo.store',
+         '-output',root/'telopack#.cnspack'])
+    package, = [p for p in root.glob('telopack*.cnspack') if p.stat().st_size]
+    args = [exe,'--import',package,'--template-hpc',root/'telo-template.fa',
+            '--layout-offsets',root/'telo-offset.csv','--tier','all=*','--no-hp-flank-filter']
+    cram_trimmed = ['--cram',root/'telo-trimmed.cram'] if shutil.which('samtools') else []
+    run([*args,'--no-extend-ends',*cram_trimmed,'--output',root/'telo-trimmed'])
+    assert sequence(root/'telo-trimmed.fasta') == double(core)
+    if cram_trimmed:
+        records = {row[0]: row for row in (
+            line.split('\t') for line in
+            run(['samtools','view',root/'telo-trimmed.cram']).stdout.splitlines())}
+        assert records['telo_left1'][5].startswith(f'{len(left_telo)}S'), records['telo_left1']
+        assert records['telo_right1'][5].endswith(f'{len(right_telo)}S'), records['telo_right1']
+        result = run(['samtools','calmd',root/'telo-trimmed.cram',root/'telo-trimmed.fasta'])
+        assert 'different' not in result.stderr
+    cram = ['--cram',root/'telo.cram'] if shutil.which('samtools') else []
+    log = run([*args,'--polish-non-hpc',*cram,'--output',root/'telo-extended'])
+    extended = sequence(root/'telo-extended.fasta')
+    (root/'telo-core.fa').write_text('>1\n'+core+'\n')
+    (root/'core-offset.csv').write_text(
+        'tig_id,piece,template_offset_hpc,template_hpc_length\n'
+        f'1,telo,{left_len},{len(core)}\n')
+    run([exe,'--import',package,'--template-hpc',root/'telo-core.fa',
+         '--layout-offsets',root/'core-offset.csv','--tier','all=*','--no-hp-flank-filter',
+         '--polish-non-hpc','--output',root/'telo-control'])
+    assert extended == sequence(root/'telo-control.fasta'), log.stderr
+    assert left_motif*95 in extended[:600] and right_motif*95 in extended[-600:], log.stderr
+
+    # One terminal N is enough to prevent raw validation of spanning reads
+    # if it is left in the draft. Exercise single Ns at both biological ends.
+    (root/'terminal-ns.fa').write_text('>1\nN'+core+'N\n')
+    (root/'terminal-ns-offset.csv').write_text(
+        'tig_id,piece,template_offset_hpc,template_hpc_length\n'
+        f'1,telo,{left_len-1},{len(core)+2}\n')
+    run([exe,'--import',package,'--template-hpc',root/'terminal-ns.fa',
+         '--layout-offsets',root/'terminal-ns-offset.csv','--tier','all=*',
+         '--no-hp-flank-filter','--polish-non-hpc','--output',root/'telo-terminal-ns'])
+    assert sequence(root/'telo-terminal-ns.fasta') == extended
+    if cram:
+        run(['samtools','quickcheck',root/'telo.cram'])
+        result = run(['samtools','calmd',root/'telo.cram',root/'telo-extended.fasta'])
+        assert 'different' not in result.stderr

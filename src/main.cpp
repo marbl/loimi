@@ -914,6 +914,31 @@ static auto first_overlapping_gap(const std::vector<HpcInterval> &gaps, size_t b
                           [](HpcInterval gap, size_t pos) { return gap.end <= pos; });
 }
 
+// Clip in HPC space before lifting the trace. Query clips in the temporary
+// alignment count runs; convert them with the original oriented read RLE.
+static bool clip_terminal_hpc(Work &w, std::string &trace, const std::string &sequence,
+                              HpcInterval retained, size_t template_length) {
+  if (w.hbegin >= retained.begin && w.hend <= retained.end)
+    return true;
+  Alignment overlap;
+  overlap.begin = w.hbegin;
+  overlap.end = w.hend;
+  overlap.ops = std::move(trace);
+  // Preserve an insertion at the original right edge when only trimming left.
+  const size_t end = retained.end + (retained.end == template_length);
+  if (!crop_alignment(overlap, retained.begin, end))
+    return false;
+  const size_t left = w.rle.offsets.at(overlap.clip_left);
+  const size_t right = w.rle.offsets.at(w.rle.bases.size() - overlap.clip_right);
+  w.a.clip_left += left;
+  w.a.clip_right += sequence.size() - right;
+  w.hbegin = overlap.begin + retained.begin;
+  w.hend = overlap.end + retained.begin;
+  w.rle = encode(sequence.substr(left, right - left));
+  trace = expand_cigar(overlap.ops);
+  return true;
+}
+
 int main(int argc, char **argv) {
   fs::path staging;
   try {
@@ -1754,6 +1779,21 @@ int main(int argc, char **argv) {
       }
       evidence.clear();
       std::vector<uint8_t>().swap(evidence_mask);
+      HpcInterval retained{0, ref.size()};
+      // Template Ns cannot receive votes. Clip unsupported terminal runs
+      // before building the raw draft so they cannot block extension reads.
+      if (!o.missing_error && !unresolved_gap.end) {
+        while (retained.begin < retained.end && selected[retained.begin].tier < 0)
+          ++retained.begin;
+        require(retained.begin < retained.end, "No supported template runs in " + name);
+        // A truncated regional context is an artificial right edge.
+        if (ref.size() == complete_template_size)
+          while (selected[retained.end - 1].tier < 0)
+            --retained.end;
+        if (retained.begin || retained.end != ref.size())
+          std::cerr << "tig " << name << ": trimmed " << retained.begin << " left and "
+                    << ref.size() - retained.end << " right unsupported runs\n";
+      }
       std::vector<size_t> prefix(ref.size() + 1);
       std::string draft;
       std::vector<HpSite> realign_sites;
@@ -1768,6 +1808,8 @@ int main(int argc, char **argv) {
         }
         bool ambiguous_call = c.tier >= int(o.tiers.size());
         ambiguous_run_calls += ambiguous_call;
+        if (i < retained.begin || i >= retained.end)
+          c.length = 0;
         prefix[i] = draft.size();
         draft.append(c.length, ref[i]);
         prefix[i + 1] = draft.size();
@@ -1790,15 +1832,25 @@ int main(int argc, char **argv) {
       // Preserve draft diagnostics in the staging directory on failure.
       if (unresolved_gap.end)
         report_coverage_failure(name, unresolved_gap);
+      for (auto &w : work)
+        if (w.reason.empty() && (w.hend <= retained.begin || w.hbegin >= retained.end)) {
+          w.reason = "OUTSIDE_SUPPORTED_TEMPLATE";
+          std::string().swap(w.trace);
+          w.a.shared_sequence.reset();
+        }
       size_t crop_begin = 0, crop_end = draft.size();
       if (o.region) {
-        require(o.region_begin < draft.size(), "Region starts beyond draft length");
-        crop_begin = o.region_begin;
-        crop_end = std::min(o.region_end, draft.size());
+        // Each removed run was one raw base in the pre-trim draft. Intersect
+        // the requested coordinates with the retained span, then rebase.
+        require(o.region_begin < retained.begin + draft.size(),
+                "Region starts beyond draft length");
+        require(o.region_end > retained.begin, "Region ends before the supported draft");
+        crop_begin = std::max(o.region_begin, retained.begin) - retained.begin;
+        crop_end = std::min(o.region_end - retained.begin, draft.size());
         // Prefix calling establishes raw coordinates. Expensive raw alignment
         // and polishing only need reads overlapping the requested raw context.
         size_t context_begin = crop_begin > o.region_flank ? crop_begin - o.region_flank : 0;
-        size_t context_end = std::min(draft.size(), o.region_end + o.region_flank);
+        size_t context_end = std::min(draft.size(), crop_end + o.region_flank);
         for (auto &w : work)
           if (w.reason.empty() &&
               (prefix[w.hend] <= context_begin || prefix[w.hbegin] >= context_end)) {
@@ -1813,13 +1865,19 @@ int main(int argc, char **argv) {
           if (!w.reason.empty())
             return;
           try {
-            w.a.begin = prefix[w.hbegin];
-            w.a.end = prefix[w.hend];
-            w.rle = encode(w.a.bases().substr(w.a.clip_left,
-                                              w.a.bases().size() - w.a.clip_left - w.a.clip_right));
+            auto seq = w.a.bases().substr(w.a.clip_left,
+                                          w.a.bases().size() - w.a.clip_left - w.a.clip_right);
+            w.rle = encode(seq);
             // Re-encoding is linear and worker-local; it avoids retaining every
             // read's run arrays between stages without repeating HPC alignment.
             auto trace = expand_cigar(w.trace);
+            if (!clip_terminal_hpc(w, trace, seq, retained, ref.size())) {
+              w.reason = "OUTSIDE_SUPPORTED_TEMPLATE";
+              w.rle = {};
+              return;
+            }
+            w.a.begin = prefix[w.hbegin];
+            w.a.end = prefix[w.hend];
             // Build a valid raw trace directly for runs, including unequal-length mismatches.
             size_t q = 0, r = w.hbegin;
             std::string ops;
@@ -1837,7 +1895,7 @@ int main(int argc, char **argv) {
             }
             w.a.ops = std::move(ops);
             // Prototype: realign the layout interval when its HPC trace has errors.
-            if (w.force_raw_alignment || w.trace.find_first_of("XID") != std::string::npos) {
+            if (w.force_raw_alignment || trace.find_first_of("XID") != std::string::npos) {
               w.raw_alignment_attempted = true;
               // The lifted HPC trace already aligns these exact raw intervals.
               // Its unit-cost edit count bounds the optimum without imposing

@@ -257,9 +257,31 @@ int main() {
   check(model.estimate('A', {{2, 4}}, 2) == 2, "Low-depth model fallback");
   check(model.estimate('C', {{2, 5}}, 2) == 2, "Unmodeled base fallback");
   check(model.estimate('A', {{4, 5}}, 4) == 4, "Unmodeled true-length fallback");
+  const std::string primary_row = "A 1 100 .01 .96 .02 .01\n";
+  const std::string signed_header = "HPC_RUN_MODEL_V2 3 5 1 .001 129\n";
+  std::istringstream signed_input(signed_header + primary_row +
+                                  "tail A 2 0 .1 1 .9\n"
+                                  "tail A 3 -1 1\n"
+                                  "tail A 4 -1 1\n");
+  const auto signed_model = RunModel::read(signed_input);
+  check(signed_model.estimate_single('A', 1, 5) == 1, "Tail preserves primary model");
+  check(signed_model.estimate_single('A', 2, 5) == 3, "Signed tail uses neighboring candidates");
+  check(signed_model.estimate('A', {{2, 6}, {3, 1}}, 2) == 3, "Signed tail scores mixed reads");
+  check(signed_model.estimate_single('A', 2, 4) == 2, "Signed tail honors model depth");
+  check(signed_model.estimate('A', {{2, 3}, {3, 1}}, 2) == 2, "Mixed tail low-depth fallback");
+  check(signed_model.estimate_single('A', 5, 5) == 5, "Single-allele tail-range fallback");
+  check(signed_model.estimate('A', {{4, 2}, {5, 5}}, 5) == 5, "Mixed tail-range fallback");
+  check(signed_model.uncertain('A', {{2, 9}}) == false, "Tail preserves uncertainty policy");
+  check(signed_model.uncertain('A', {{2, 8}, {3, 2}}), "Mixed tail uses original uncertainty");
   for (const std::string &bad :
-       {"HPC_RUN_MODEL_V1 3 5\nA 2 1 .1 .2 .3 .4\n", "HPC_RUN_MODEL_V1 3 5\nA 1 1 0 .2 .3 .5\n",
-        "HPC_RUN_MODEL_V1 3 5\nA 1 1 .1 .2 .3 .5\n"}) {
+       {std::string("HPC_RUN_MODEL_V1 3 5\nA 2 1 .1 .2 .3 .4\n"),
+        std::string("HPC_RUN_MODEL_V1 3 5\nA 1 1 0 .2 .3 .5\n"),
+        std::string("HPC_RUN_MODEL_V1 3 5\nA 1 1 .1 .2 .3 .5\n"), signed_header + primary_row,
+        signed_header + primary_row + "tail A 2 -2 1\n",
+        signed_header + primary_row + "tail A 2 0 .25 0 .75\n",
+        signed_header + primary_row + "tail A 2 0 .25 1\n",
+        signed_header + primary_row + "tail A 2 0 1\ntail A 2 1 1\n",
+        signed_header + primary_row + "tail C 2 0 1\n"}) {
     bool invalid = false;
     try {
       std::istringstream input(bad);

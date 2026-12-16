@@ -67,8 +67,9 @@ struct Call {
 using Histogram = std::map<uint32_t, uint32_t>;
 // Rounded mean is an opt-in diagnostic estimator; mode remains the default.
 Call call(const std::vector<Histogram> &tiers, uint32_t min_support, bool rounded_mean = false);
-// Conditional run-length likelihoods. Each base has contiguous true-length
-// rows beginning at one; the last observed bin includes all longer observations.
+// Conditional run-length likelihoods. The primary rows are contiguous from one
+// and pool large observations into their last bin. An optional signed-error
+// tail applies only to modal lengths beyond those rows.
 // Models are optional and never change tier eligibility or placement preference.
 class RunModel {
 public:
@@ -81,6 +82,10 @@ public:
   bool uncertain(char base, const Histogram &observations) const;
 
 private:
+  using SignedRows = std::map<uint32_t, std::map<int64_t, double>>;
+  const SignedRows *tail_for(char base, uint32_t mode) const;
+  uint32_t estimate_tail(const SignedRows &rows, const Histogram &observations,
+                         uint32_t mode) const;
   std::vector<double> likelihood_scores(char base, const Histogram &observations,
                                         bool require_eligible = true) const;
   size_t observed_max = 0;
@@ -88,6 +93,9 @@ private:
   std::map<char, std::vector<std::vector<double>>> log_probabilities;
   // Single-allele predictions are independent of depth once the minimum is met.
   std::map<char, std::vector<uint32_t>> single_allele_calls;
+  std::map<char, SignedRows> tail_probabilities;
+  uint32_t tail_radius = 0, tail_outlier_bins = 0;
+  double tail_outlier_fraction = 0;
 };
 // Replace reference[begin:end] with alt. Empty intervals represent insertions.
 struct Edit {

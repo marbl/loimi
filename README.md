@@ -181,13 +181,20 @@ Under the default missing-run policy, Loimi trims unsupported template runs,
 including leading and trailing Ns, before raw alignment. End extension uses
 anchored read overhangs at the trimmed biological end, including query bases
 clipped during trimming.
+
+`--max-error` (default `0.15`) controls read alignment, the terminal anchor
+check over up to 100 alignment columns inside the contig, and overhang
+alignment and vote filtering outside the contig. `--hpc-filter-error`
+(default `0.15`) controls local voting during draft HPC expansion.
+
 The caller starts with a seed from the first adequately supported tier,
 repairs the seed path with read evidence, and stops its call at the first
 unsupported run. An alternate seed can add a supported continuation if it
 aligns from the same boundary and agrees across the final 500 alignment
-columns before the join, or the full overlap if shorter. This check allows
-one single-base indel or substitution and requires exact matches in the final
-five columns, or across the entire overlap if it is shorter than five.
+columns before the join, or the full overlap if shorter. This separate splice
+check allows up to 5% mismatches or indel bases (25 edits in 500 columns)
+and requires exact matches in the final five columns, or across the entire
+overlap if it is shorter than five.
 Each added run requires two distinct read IDs by default. Use
 `--min-end-support` to change that depth and `--max-end-extension` to change
 the default cap of 50,000 raw bases per end. `--no-extend-ends` disables this

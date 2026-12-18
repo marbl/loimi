@@ -63,13 +63,15 @@ int main() {
     check(!supported_end_splice(edited), "An edit within five columns of the join was accepted");
     edited[494] = '=';
     check(!supported_end_splice(edited), "An inexact join was accepted");
-    edited[495] = '=';
-    edited[0] = op;
-    edited[488] = op;
-    check(!supported_end_splice(edited), "Two edits in the 500-column overlap were accepted");
+    edited = splice;
+    std::fill_n(edited.begin(), 25, op);
+    check(supported_end_splice(edited), "A 5% splice overlap was rejected");
+    edited[25] = op;
+    check(!supported_end_splice(edited), "More than 5% splice edits were accepted");
     check(supported_end_splice(edited.substr(1) + "="), "An edit outside the overlap was counted");
   }
-  check(supported_end_splice("=X====="), "A short overlap with an exact join was rejected");
+  check(supported_end_splice("X" + std::string(19, '=')), "A 5% short overlap was rejected");
+  check(!supported_end_splice("X" + std::string(18, '=')), "Short overlap exceeded 5% edits");
   check(supported_end_splice("==="), "An entirely exact short overlap was rejected");
   check(!supported_end_splice("X=="), "An inexact short overlap was accepted");
   check(!supported_end_splice(""), "An empty splice was accepted");

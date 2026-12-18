@@ -138,9 +138,11 @@ uniformly wrong repeat with apparently strong support.
 **End extension** uses overhangs from reads anchored at an actual template
 end. The seed supplies a proposed path, and support is tested again at each
 run along the extension. A longer supported candidate can continue a short
-seed's call when the paths agree at the join. This keeps already called
-bases while allowing deeper evidence from another tier to recover the rest
-of a telomere. Extension stops when support runs out or at the cap. It
+seed's call when the final 500 alignment columns of the overlap (or all
+columns for a shorter overlap) have at most 5% edits. Up to five columns
+ending at the join must match exactly. This keeps already called bases
+while allowing deeper evidence from another tier to recover the rest of a
+telomere. Extension stops when support runs out or at the cap. It
 preserves packaged clips and does not turn internal regional crops into
 biological ends.
 
